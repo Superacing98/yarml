@@ -33,7 +33,6 @@ from collections import Counter
 from hashlib import sha256
 import signal as signal_module
 from lxml import etree
-import tf_scorer
 
 RELEVANT_EXTENSIONS = [".asp", ".vbs", ".ps", ".ps1", ".tmp", ".bas", ".bat", ".cmd", ".com", ".cpl",
                        ".crt", ".dll", ".exe", ".msc", ".scr", ".sys", ".vb", ".vbe", ".vbs", ".wsc",
@@ -939,6 +938,10 @@ def filter_string_set(string_set):
                 is_utf = False
                 # print "SCORE: %s\tUTF: %s\tSTRING: %s" % ( localStringScores[string], is_utf, string )
 
+    # yarML: add the ML bonus on top of the heuristic score ------------------
+    if ml_scorer is not None and localStringScores:
+        apply_ml_scores(localStringScores, set(utfstrings))
+
     sorted_set = sorted(localStringScores.items(), key=operator.itemgetter(1), reverse=True)
 
     # Only the top X strings
@@ -966,6 +969,26 @@ def filter_string_set(string_set):
 
     # return the filtered set
     return result_set
+
+
+def apply_ml_scores(localStringScores, utf_set):
+    """
+    yarML: adds an ML bonus in [0, 10 * --ml-weight] to the yarGen score of every string.
+    The bonus is additive and never negative, so the model can promote strings but cannot
+    push out a string that the yarGen heuristics would have kept.
+    Also updates the global stringScores (used for $x selection and --score comments).
+    """
+    strings = list(localStringScores.keys())
+    probs = ml_scorer.predict(strings)
+    weight = float(args.ml_weight)
+    for string, prob in zip(strings, probs):
+        bonus = weight * prob * 10.0
+        localStringScores[string] += bonus
+        mlScores[string] = prob
+        original_string = "UTF16LE:%s" % string if string in utf_set else string
+        stringScores[original_string] = localStringScores[string]
+        if args.trace:
+            print("ML: %.3f (+%.2f) %s" % (prob, bonus, string))
 
 
 def generate_general_condition(file_info):
@@ -1571,6 +1594,8 @@ def get_rule_strings(string_elements, opcode_elements):
         if string[:8] == "UTF16LE:":
             string = string[8:]
             enc = " wide"
+        if args.score and string in mlScores:
+            score_comment += " /* ml: '%.3f' */" % mlScores[string]
         if string in base64strings:
             base64comment = " /* base64 encoded string '%s' */" % base64strings[string].decode()
         if string in hexEncStrings:
@@ -2112,6 +2137,18 @@ if __name__ == '__main__':
     group_opcode.add_argument('-n', help='Number of opcodes to add if not enough high scoring string could be found '
                                          '(default=3)', metavar='opcode-num', default=3)
 
+    group_ml = parser.add_argument_group('Machine Learning (yarML)')
+    group_ml.add_argument('--ml', action='store_true', default=False,
+                          help='Add an ML bonus to the string scores (requires TensorFlow)')
+    group_ml.add_argument('--ml-model', dest='ml_model', metavar='bundle.json',
+                          default='./model/string_scorer_cnn_v2_16GB.json',
+                          help='ML scorer bundle: model + tokenizer + preprocessing '
+                               '(default=./model/string_scorer_cnn_v2_16GB.json)')
+    group_ml.add_argument('--ml-weight', dest='ml_weight', metavar='weight', type=float, default=1.0,
+                          help='Max ML bonus is 10 * weight points; 0 disables the effect (default=1.0)')
+    group_ml.add_argument('--ml-batch', dest='ml_batch', metavar='size', type=int, default=1024,
+                          help='Prediction batch size (default=1024)')
+
     group_inverse = parser.add_argument_group('Inverse Mode (unstable)')
     group_inverse.add_argument('--inverse', help=argparse.SUPPRESS, action='store_true', default=False)
     group_inverse.add_argument('--nodirname', help=argparse.SUPPRESS, action='store_true', default=False)
@@ -2150,6 +2187,24 @@ Recommended command line:
     use_opcodes = False
     if args.opcodes:
         use_opcodes = True
+
+    # yarML string scorer (only imported with --ml, so TensorFlow stays optional)
+    ml_scorer = None
+    mlScores = {}
+    if args.ml and args.m:
+        try:
+            from yarml import StringScorer, StringScorerError
+        except ImportError as e:
+            print("[E] Cannot import the yarml package: %s" % e)
+            sys.exit(1)
+        try:
+            print("[+] Loading ML string scorer from %s ..." % args.ml_model)
+            ml_scorer = StringScorer(get_abs_path(args.ml_model), batch_size=args.ml_batch)
+            print("[+] ML string scorer ready: %s - max bonus %.1f points" %
+                  (ml_scorer.describe(), 10.0 * args.ml_weight))
+        except StringScorerError as e:
+            print("[E] Cannot load the ML string scorer: %s" % e)
+            sys.exit(1)
 
     # Read PEStudio string list
     pestudio_strings = {}

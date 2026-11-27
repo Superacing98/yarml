@@ -1,0 +1,10 @@
+{
+  "name": "char-cnn-v2-16GB",
+  "description": "Char-level CNN trained by train_model_tf.py on token/x_data_padded.npy (tokenizer.py, dataset/strings_dataset.csv)",
+  "model": "yara_scorer_cnn_v2_16GB.h5",
+  "tokenizer": "../token/tokenizer.json",
+  "char_level": true,
+  "max_len": 128,
+  "padding": "post",
+  "truncating": "post"
+}
