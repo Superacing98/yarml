@@ -194,11 +194,31 @@ def main(argv=None):
         raise SystemExit("[E] %s has no dbs/ folder: run 'python yarGen.py --update' there first "
                          "or pass --yargen-cwd" % yargen_cwd)
 
-    print("[+] Reading corpus %s ..." % args.corpus)
-    corpus = ev.collect_corpus(args.corpus, max_size)
+    corpus_root = os.path.abspath(args.corpus)
+    print("[+] Reading corpus %s ..." % corpus_root)
+    if not os.path.isdir(corpus_root):
+        raise SystemExit("[E] Corpus folder not found: %s" % corpus_root)
+    for g in args.goodware:
+        if not os.path.isdir(g):
+            raise SystemExit("[E] Goodware folder not found: %s" % os.path.abspath(g))
+    corpus = ev.collect_corpus(corpus_root, max_size)
     train, test, skipped = split_corpus(corpus, args.test_ratio, args.seed, args.min_family_size)
     if not train or not test:
-        raise SystemExit("[E] Not enough samples: need families with at least %d files" % args.min_family_size)
+        all_files = sum(1 for _ in ev.iter_files(corpus_root))
+        sizes = {}
+        for fam in corpus.values():
+            sizes[fam] = sizes.get(fam, 0) + 1
+        msg = ["[E] Not enough samples to build a train/test split.",
+               "    files found: %d, usable (<= %d MB): %d" % (all_files, args.max_size, len(corpus)),
+               "    families (first-level sub-folders): %d" % len(sizes)]
+        if sizes:
+            top = sorted(sizes.items(), key=lambda kv: -kv[1])[:10]
+            msg.append("    largest: " + ", ".join("%s=%d" % kv for kv in top))
+        msg.append("    need at least one family with >= %d files (--min-family-size). Expected layout: "
+                   "%s\\<family>\\<samples>" % (args.min_family_size, corpus_root))
+        if all_files > len(corpus):
+            msg.append("    %d files were skipped as larger than --max-size" % (all_files - len(corpus)))
+        raise SystemExit("\n".join(msg))
     print("[+] Families: %d  train: %d  test: %d  skipped families: %d" % (
         len(set(train.values())), len(train), len(test), len(skipped)))
 
