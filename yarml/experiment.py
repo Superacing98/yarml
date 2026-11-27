@@ -123,8 +123,8 @@ def write_markdown(path, meta, results, skipped):
               "|---|---|---|---|---|---|---|---|---|"]
     for name, res in results.items():
         if "error" in res:
-            lines.append("| %s | yarGen failed (exit %s), see %s | | | | | | | |" % (
-                name, res["error"], res["log"]))
+            lines.append("| %s | %s, see `%s` | | | | | | | |" % (
+                name, str(res["error"]).replace("|", "/"), res["log"]))
             continue
         s = res["summary"]
         lines.append("| %s | %d | %d | %s | %s | %s | %d | %s | %d |" % (
@@ -175,6 +175,9 @@ def main(argv=None):
     p.add_argument("--yargen-cwd", default=None,
                    help="Working dir for yarGen, must contain ./dbs (default: the yarGen.py folder)")
     p.add_argument("--python", default=sys.executable, help="Python used to run yarGen")
+    p.add_argument("--reuse-rules", action="store_true",
+                   help="Skip yarGen for a config whose <out>/<name>.yar already exists (same seed/corpus "
+                        "give the same split, so the rules stay valid)")
     p.add_argument("--keep-train", action="store_true", help="Keep the hard-linked train set in <out>/train")
     args = p.parse_args(argv)
 
@@ -240,16 +243,27 @@ def main(argv=None):
             name = cfg["name"]
             rules_path = os.path.join(out, "%s.yar" % name)
             log_path = os.path.join(out, "%s.yargen.log" % name)
-            print("[+] [%s] running yarGen ... (log: %s)" % (name, log_path))
-            code, secs, cmd = run_yargen(args.python, args.yargen, train_dir, rules_path,
-                                         cfg["args"] + common, log_path, yargen_cwd)
-            if code != 0 or not os.path.isfile(rules_path):
-                print("[E] [%s] yarGen failed with exit code %s" % (name, code))
-                results[name] = {"error": code, "log": log_path, "command": cmd}
+            if args.reuse_rules and os.path.isfile(rules_path):
+                print("[+] [%s] reusing existing %s (yarGen skipped)" % (name, rules_path))
+                secs, cmd = None, None
+            else:
+                print("[+] [%s] running yarGen ... (log: %s)" % (name, log_path))
+                code, secs, cmd = run_yargen(args.python, args.yargen, train_dir, rules_path,
+                                             cfg["args"] + common, log_path, yargen_cwd)
+                if code != 0 or not os.path.isfile(rules_path):
+                    print("[E] [%s] yarGen failed with exit code %s" % (name, code))
+                    results[name] = {"error": "yarGen exit code %s" % code, "log": log_path, "command": cmd}
+                    continue
+                print("[+] [%s] yarGen done in %.0fs, evaluating ..." % (name, secs))
+            try:
+                report = ev.evaluate(rules_path, test, goodware, train_hash_family, args.timeout)
+            except Exception as e:  # e.g. yara.SyntaxError: keep going with the other configs
+                print("[E] [%s] evaluation failed: %s" % (name, e))
+                if "SyntaxError" in type(e).__name__:
+                    print("    try: python -m yarml.fix_rules \"%s\"  and rerun with --reuse-rules" % rules_path)
+                results[name] = {"error": "evaluation failed: %s" % e, "log": log_path, "command": cmd}
                 continue
-            print("[+] [%s] yarGen done in %.0fs, evaluating ..." % (name, secs))
-            report = ev.evaluate(rules_path, test, goodware, train_hash_family, args.timeout)
-            report["yargen_seconds"] = round(secs, 1)
+            report["yargen_seconds"] = round(secs, 1) if secs is not None else None
             report["command"] = cmd
             results[name] = report
             print(ev.format_summary(name, report["summary"]))

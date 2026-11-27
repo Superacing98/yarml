@@ -1597,13 +1597,13 @@ def get_rule_strings(string_elements, opcode_elements):
         if args.score and string in mlScores:
             score_comment += " /* ml: '%.3f' */" % mlScores[string]
         if string in base64strings:
-            base64comment = " /* base64 encoded string '%s' */" % base64strings[string].decode()
+            base64comment = " /* base64 encoded string '%s' */" % comment_safe(base64strings[string].decode())
         if string in hexEncStrings:
-            hexEncComment = " /* hex encoded string '%s' */" % removeNonAsciiDrop(hexEncStrings[string]).decode()
+            hexEncComment = " /* hex encoded string '%s' */" % comment_safe(removeNonAsciiDrop(hexEncStrings[string]).decode())
         if string in pestudioMarker and args.score:
-            pestudio_comment = " /* PEStudio Blacklist: %s */" % pestudioMarker[string]
+            pestudio_comment = " /* PEStudio Blacklist: %s */" % comment_safe(pestudioMarker[string])
         if string in reversedStrings:
-            reversedComment = " /* reversed goodware string '%s' */" % reversedStrings[string]
+            reversedComment = " /* reversed goodware string '%s' */" % comment_safe(reversedStrings[string])
 
         # Extra checks
         if is_hex_encoded(string, check_length=False):
@@ -1869,6 +1869,12 @@ def extract_hex_strings(s):
         except Exception as e:
             traceback.print_exc()
     return strings
+
+
+def comment_safe(text):
+    """Text placed inside a /* */ comment must not close it: decoded base64/hex and
+    reversed strings can contain '*/', which used to break the rule file."""
+    return str(text).replace("*/", "* /")
 
 
 def removeNonAsciiDrop(string):
