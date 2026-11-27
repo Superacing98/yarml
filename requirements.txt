@@ -1,7 +1,8 @@
 lief>=0.13.0
 lxml>=4.9.0
-tensorflow>=2.10.0
+tensorflow>=2.10.0  # optional for yarGen --ml (numpy engine is used by default)
 numpy>=1.21.0
+h5py>=3.0.0  # numpy inference engine (yarml.numpy_model), reads the .h5 models without TensorFlow
 pandas>=1.3.0
 scikit-learn>=1.0.0
 tqdm>=4.62.0

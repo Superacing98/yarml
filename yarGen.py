@@ -1151,6 +1151,7 @@ def generate_rules(file_strings, file_opcodes, super_rules, file_info, inverse_s
                     cleanedName = "sig_" + cleanedName
                 # clean name from all characters that would cause errors
                 cleanedName = re.sub(r'[^\w]', '_', cleanedName)
+                cleanedName = yara_identifier(cleanedName, "", reserve=8)
                 # Check if already printed
                 if cleanedName in printed_rules:
                     printed_rules[cleanedName] += 1
@@ -1338,27 +1339,22 @@ def generate_rules(file_strings, file_opcodes, super_rules, file_info, inverse_s
                     if unique_imphash in good_imphashes_db:
                         unique_imphash = ""
 
-                # Shorten rule name
-                rule_name = rule_name[:124]
-                # Add count if rule name already taken
-                if rule_name not in super_rule_names:
-                    rule_name = "%s_%s" % (rule_name, super_rule_count)
-                super_rule_names.append(rule_name)
-
-                # Create a list of files
-                file_listing = ", ".join(file_list)
-
+                # clean name from all characters that would cause errors
+                rule_name = re.sub(r'[^\w]', '_', rule_name)
                 # File name starts with a number
                 if re.search(r'^[0-9]', rule_name):
                     rule_name = "sig_" + rule_name
-                # clean name from all characters that would cause errors
-                rule_name = re.sub(r'[^\w]', '_', rule_name)
-                # Check if already printed
-                if rule_name in printed_rules:
-                    printed_combi[rule_name] += 1
-                    rule_name = rule_name + "_" + str(printed_combi[rule_name])
-                else:
-                    printed_combi[rule_name] = 1
+                # Shorten the name *before* adding the counter: YARA identifiers
+                # are limited to 128 characters
+                rule_name = yara_identifier(rule_name, "_%s" % super_rule_count)
+                # Check if already taken (the counter makes this rare)
+                while rule_name in printed_rules or rule_name in printed_combi:
+                    rule_name = yara_identifier(rule_name, "_x")
+                printed_combi[rule_name] = 1
+                super_rule_names.append(rule_name)
+
+                # Create a list of files (YARA strings are limited to ~8 KB)
+                file_listing = shorten_listing(file_list)
 
                 # Print rule title
                 rule += "rule %s {\n" % rule_name
@@ -1494,6 +1490,7 @@ def generate_rules(file_strings, file_opcodes, super_rules, file_info, inverse_s
                     cleanedName = "sig_" + cleanedName
                 # clean name from all characters that would cause errors
                 cleanedName = re.sub(r'[^\w]', '_', cleanedName)
+                cleanedName = yara_identifier(cleanedName, "", reserve=8)
                 # Check if already printed
                 if cleanedName in printed_rules:
                     printed_rules[cleanedName] += 1
@@ -1618,6 +1615,7 @@ def get_rule_strings(string_elements, opcode_elements):
         # Show as fullword
         if is_fullword:
             fullword = " fullword"
+        string = escape_control_chars(string)
 
         # Now compose the rule line
         if float(stringScores[initial_string]) > score_highly_specific:
@@ -1871,10 +1869,42 @@ def extract_hex_strings(s):
     return strings
 
 
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
 def comment_safe(text):
-    """Text placed inside a /* */ comment must not close it: decoded base64/hex and
-    reversed strings can contain '*/', which used to break the rule file."""
-    return str(text).replace("*/", "* /")
+    """Text placed inside a /* */ comment must not break the rule file: decoded
+    base64/hex and reversed strings can contain '*/' (ends the comment early) and
+    NUL bytes (YARA stops reading at a NUL: 'unexpected end of file')."""
+    return CONTROL_CHARS_RE.sub("", str(text)).replace("*/", "* /")
+
+
+YARA_MAX_IDENTIFIER = 128
+
+
+def yara_identifier(name, suffix="", reserve=0):
+    """Cut a rule name so that name + suffix (+ reserve chars added later) fits
+    YARA's 128-character identifier limit."""
+    keep = YARA_MAX_IDENTIFIER - len(suffix) - reserve
+    return name[:keep] + suffix
+
+
+def shorten_listing(file_list, max_len=1000):
+    """'a, b, c' limited to max_len characters, e.g. 'a, b ... (+12 more files)'."""
+    listing = ", ".join(file_list)
+    if len(listing) <= max_len:
+        return listing
+    shown = []
+    for name in file_list:
+        if len(", ".join(shown + [name])) > max_len:
+            break
+        shown.append(name)
+    return "%s ... (+%d more files)" % (", ".join(shown), len(file_list) - len(shown))
+
+
+def escape_control_chars(string):
+    """Write raw control bytes of a rule string (e.g. 0x1f) as \\xNN escapes."""
+    return CONTROL_CHARS_RE.sub(lambda m: "\\x%02x" % ord(m.group()), string)
 
 
 def removeNonAsciiDrop(string):
@@ -2155,6 +2185,9 @@ if __name__ == '__main__':
                           help='Max ML bonus is 10 * weight points; 0 disables the effect (default=1.0)')
     group_ml.add_argument('--ml-batch', dest='ml_batch', metavar='size', type=int, default=1024,
                           help='Prediction batch size (default=1024)')
+    group_ml.add_argument('--ml-engine', dest='ml_engine', choices=['auto', 'numpy', 'tensorflow'], default='auto',
+                          help='Inference engine: numpy needs no TensorFlow and reads any Keras 2 .h5; '
+                               'auto tries numpy and falls back to TensorFlow (default=auto)')
 
     group_inverse = parser.add_argument_group('Inverse Mode (unstable)')
     group_inverse.add_argument('--inverse', help=argparse.SUPPRESS, action='store_true', default=False)
@@ -2206,7 +2239,8 @@ Recommended command line:
             sys.exit(1)
         try:
             print("[+] Loading ML string scorer from %s ..." % args.ml_model)
-            ml_scorer = StringScorer(get_abs_path(args.ml_model), batch_size=args.ml_batch)
+            ml_scorer = StringScorer(get_abs_path(args.ml_model), batch_size=args.ml_batch,
+                                     engine=args.ml_engine)
             print("[+] ML string scorer ready: %s - max bonus %.1f points" %
                   (ml_scorer.describe(), 10.0 * args.ml_weight))
         except StringScorerError as e:
