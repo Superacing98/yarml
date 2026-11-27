@@ -97,7 +97,9 @@ def run_yargen(python, yargen, train_dir, rules_out, args, log_path, cwd):
     with open(log_path, "w", encoding="utf-8", errors="replace") as log:
         log.write("$ %s\n\n" % " ".join(cmd))
         log.flush()
-        proc = subprocess.run(cmd, cwd=cwd, stdout=log, stderr=subprocess.STDOUT)
+        # unbuffered: the log is written line by line, so progress can be followed live
+        env = dict(os.environ, PYTHONUNBUFFERED="1")
+        proc = subprocess.run(cmd, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, env=env)
     return proc.returncode, time.time() - t0, cmd
 
 
