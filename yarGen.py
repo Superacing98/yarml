@@ -33,6 +33,7 @@ from collections import Counter
 from hashlib import sha256
 import signal as signal_module
 from lxml import etree
+import tf_scorer
 
 RELEVANT_EXTENSIONS = [".asp", ".vbs", ".ps", ".ps1", ".tmp", ".bas", ".bat", ".cmd", ".com", ".cpl",
                        ".crt", ".dll", ".exe", ".msc", ".scr", ".sys", ".vb", ".vbe", ".vbs", ".wsc",

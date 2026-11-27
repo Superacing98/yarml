@@ -22,3 +22,31 @@ results/
 
 # YARA Rules
 yargen_rules.yar
+
+# ---- yarML additions ----
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Training artefacts too large for GitHub (>50MB) or reproducible
+token/x_data_padded.npy
+token/y_data_labels.npy
+token/tokenizer2.json
+model/yara_string_scorer_v2_rf.joblib
+model/yara_scorer_cnn_v2_2.h5
+model/yara_scorer_best.h5
+model/yara_scorer_cnn_pro.h5
+tf_logs/
+training_history.png
+
+# Samples - never commit binaries / malware
+samples/
+malware/
+goodware/
+corpus/
+
+# Generated output
+output/
+eval_results/
+/*.yar
