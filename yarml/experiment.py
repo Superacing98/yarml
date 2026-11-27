@@ -97,8 +97,10 @@ def run_yargen(python, yargen, train_dir, rules_out, args, log_path, cwd):
     with open(log_path, "w", encoding="utf-8", errors="replace") as log:
         log.write("$ %s\n\n" % " ".join(cmd))
         log.flush()
-        # unbuffered: the log is written line by line, so progress can be followed live
-        env = dict(os.environ, PYTHONUNBUFFERED="1")
+        # unbuffered: the log is written line by line, so progress can be followed live.
+        # fixed hash seed: yarGen iterates over sets, so without it the rules change
+        # slightly from run to run and configs would not be compared on equal terms
+        env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONHASHSEED="0")
         proc = subprocess.run(cmd, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, env=env)
     return proc.returncode, time.time() - t0, cmd
 
@@ -173,6 +175,8 @@ def main(argv=None):
     p.add_argument("--min-family-size", type=int, default=2)
     p.add_argument("--max-size", type=int, default=10, help="Skip files larger than N MB (default 10, as yarGen)")
     p.add_argument("--timeout", type=int, default=60, help="YARA timeout per file in seconds")
+    p.add_argument("--threads", type=int, default=ev.default_threads(),
+                   help="Files scanned in parallel during evaluation (default: CPU count, max 8)")
     p.add_argument("--yargen", default=DEFAULT_YARGEN, help="Path to yarGen.py")
     p.add_argument("--yargen-cwd", default=None,
                    help="Working dir for yarGen, must contain ./dbs (default: the yarGen.py folder)")
@@ -258,7 +262,8 @@ def main(argv=None):
                     continue
                 print("[+] [%s] yarGen done in %.0fs, evaluating ..." % (name, secs))
             try:
-                report = ev.evaluate(rules_path, test, goodware, train_hash_family, args.timeout)
+                report = ev.evaluate(rules_path, test, goodware, train_hash_family, args.timeout,
+                                     threads=args.threads)
             except Exception as e:  # e.g. yara.SyntaxError: keep going with the other configs
                 print("[E] [%s] evaluation failed: %s" % (name, e))
                 if "SyntaxError" in type(e).__name__:

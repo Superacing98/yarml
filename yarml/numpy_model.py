@@ -14,6 +14,9 @@ fall back to TensorFlow.
 """
 
 import json
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Sequence
 
 import numpy as np
@@ -128,6 +131,7 @@ class NumpySequential:
                 if kind not in self.SUPPORTED:
                     raise UnsupportedModel("layer '%s' is not supported" % kind)
                 self.layers.append((kind, cfg, self._weights(group, cfg.get("name"), kind)))
+        self._tables_lock = threading.Lock()
         self._check()
 
     @staticmethod
@@ -162,38 +166,122 @@ class NumpySequential:
         if self.layers[-1][0] not in ("Dense", "Activation"):
             raise UnsupportedModel("model must end with a Dense/Activation layer")
 
+    # The fused convolution is memory bound: blocks of 8 strings keep the (8, len, filters)
+    # buffer in the CPU cache (measured ~10x faster than blocks of 1024), and a few threads
+    # help because NumPy releases the GIL while gathering and adding.
+    MICRO_BATCH = 8
+    THREADS = 4
+
     def predict(self, X: np.ndarray, batch_size: int = 1024) -> np.ndarray:
-        out = [self._forward(X[i:i + batch_size]) for i in range(0, len(X), batch_size)]
-        return np.concatenate(out, axis=0) if out else np.zeros((0, self.output_units), np.float32)
+        if len(X) == 0:
+            return np.zeros((0, self.output_units), np.float32)
+        step = self.MICRO_BATCH if getattr(self, "fuse", True) else batch_size
+        n = len(X)
+        # Pad to a multiple of the block size: BLAS may round differently for a shorter
+        # last block, and a string's score must not depend on which strings share its
+        # block (otherwise ties between equal scores can flip from run to run).
+        if n % step:
+            X = np.concatenate([X, np.zeros((step - n % step, X.shape[1]), dtype=X.dtype)])
+        chunks = [X[i:i + step] for i in range(0, len(X), step)]
+        threads = min(self.THREADS, os.cpu_count() or 1)
+        if threads > 1 and len(chunks) > 1:
+            if getattr(self, "_pool", None) is None:
+                self._pool = ThreadPoolExecutor(max_workers=threads)
+            out = list(self._pool.map(self._forward, chunks))
+        else:
+            out = [self._forward(c) for c in chunks]
+        return np.concatenate(out, axis=0)[:n]
+
+    # Embedding followed by Conv1D: conv(E[x])[t] = sum_j E[x[t*s + j*d]] @ W[j]. With a
+    # small vocabulary the products E @ W[j] are computed once (vocab x filters) and the
+    # convolution becomes a sum of table look-ups: same result, a fraction of the work.
+    def _fused_tables(self, emb_w, cfg, w):
+        key = id(w[0])
+        with self._tables_lock:
+            return self._fused_tables_locked(key, emb_w, w)
+
+    def _fused_tables_locked(self, key, emb_w, w):
+        tables = getattr(self, "_tables", {})
+        if key not in tables:
+            kernel = w[0]                                   # (k, dim, filters)
+            vocab = emb_w.shape[0]
+            if vocab * kernel.shape[0] > 4_000_000:        # too big to be worth it
+                tables[key] = None
+            else:
+                t = np.einsum("vd,kdf->kvf", emb_w, kernel).astype(np.float32)
+                # an extra all-zero row: zero padding of the *embedded* sequence
+                tables[key] = np.concatenate([t, np.zeros((t.shape[0], 1, t.shape[2]), np.float32)], axis=1)
+            self._tables = tables
+        return tables[key]
+
+    def _fused_conv(self, ids, cfg, w, tables):
+        k = tables.shape[0]
+        pad_id = tables.shape[1] - 1
+        stride = int(_first(cfg.get("strides", 1)))
+        dil = int(_first(cfg.get("dilation_rate", 1)))
+        padding = cfg.get("padding", "valid")
+        span = (k - 1) * dil + 1
+        if padding == "same":
+            total = max((int(np.ceil(ids.shape[1] / stride)) - 1) * stride + span - ids.shape[1], 0)
+            ids = np.pad(ids, ((0, 0), (total // 2, total - total // 2)), constant_values=pad_id)
+        elif padding == "causal":
+            ids = np.pad(ids, ((0, 0), (span - 1, 0)), constant_values=pad_id)
+        elif padding != "valid":
+            raise UnsupportedModel("Conv1D padding '%s' is not supported" % padding)
+        n = (ids.shape[1] - span) // stride + 1
+        out = np.zeros((ids.shape[0], n, tables.shape[2]), dtype=np.float32)
+        for j in range(k):
+            start = j * dil
+            out += tables[j][ids[:, start:start + (n - 1) * stride + 1:stride]]
+        if cfg.get("use_bias", True):
+            out += w[1]
+        return _activation(cfg.get("activation"))(out)
 
     def _forward(self, x):
-        for kind, cfg, w in self.layers:
-            if kind == "Embedding":
-                x = w[0][x]
-            elif kind == "Conv1D":
-                x = self._conv1d(x, cfg, w)
-            elif kind == "GlobalMaxPooling1D":
-                x = x.max(axis=1)
-            elif kind == "GlobalAveragePooling1D":
-                x = x.mean(axis=1)
-            elif kind == "MaxPooling1D":
-                size = int(_first(cfg.get("pool_size", 2)))
-                stride = int(_first(cfg.get("strides") or size))
-                if cfg.get("padding", "valid") != "valid":
-                    raise UnsupportedModel("MaxPooling1D padding='same' is not supported")
-                n = (x.shape[1] - size) // stride + 1
-                x = np.stack([x[:, i * stride:i * stride + size].max(axis=1) for i in range(n)], axis=1)
-            elif kind == "Flatten":
-                x = x.reshape(len(x), -1)
-            elif kind == "Dense":
-                x = x @ w[0]
-                if cfg.get("use_bias", True):
-                    x = x + w[1]
-                x = _activation(cfg.get("activation"))(x)
-            elif kind == "Activation":
-                x = _activation(cfg.get("activation"))(x)
-            # InputLayer, Dropout, SpatialDropout1D: identity at inference
+        layers = self.layers
+        i = 0
+        while i < len(layers):
+            kind, cfg, w = layers[i]
+            if kind == "Embedding" and i + 1 < len(layers) and layers[i + 1][0] == "Conv1D" \
+                    and getattr(self, "fuse", True):
+                ccfg, cw = layers[i + 1][1], layers[i + 1][2]
+                if ccfg.get("data_format", "channels_last") == "channels_last" and int(ccfg.get("groups", 1)) == 1:
+                    tables = self._fused_tables(w[0], ccfg, cw)
+                    if tables is not None:
+                        x = self._fused_conv(x, ccfg, cw, tables)
+                        i += 2
+                        continue
+            x = self._layer(kind, cfg, w, x)
+            i += 1
         return x.astype(np.float32)
+
+    def _layer(self, kind, cfg, w, x):
+        if kind == "Embedding":
+            x = w[0][x]
+        elif kind == "Conv1D":
+            x = self._conv1d(x, cfg, w)
+        elif kind == "GlobalMaxPooling1D":
+            x = x.max(axis=1)
+        elif kind == "GlobalAveragePooling1D":
+            x = x.mean(axis=1)
+        elif kind == "MaxPooling1D":
+            size = int(_first(cfg.get("pool_size", 2)))
+            stride = int(_first(cfg.get("strides") or size))
+            if cfg.get("padding", "valid") != "valid":
+                raise UnsupportedModel("MaxPooling1D padding='same' is not supported")
+            n = (x.shape[1] - size) // stride + 1
+            x = np.stack([x[:, i * stride:i * stride + size].max(axis=1) for i in range(n)], axis=1)
+        elif kind == "Flatten":
+            x = x.reshape(len(x), -1)
+        elif kind == "Dense":
+            x = x @ w[0]
+            if cfg.get("use_bias", True):
+                x = x + w[1]
+            x = _activation(cfg.get("activation"))(x)
+        elif kind == "Activation":
+            x = _activation(cfg.get("activation"))(x)
+        # InputLayer, Dropout, SpatialDropout1D: identity at inference
+        return x
 
     @staticmethod
     def _conv1d(x, cfg, w):

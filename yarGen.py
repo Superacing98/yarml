@@ -16,6 +16,7 @@ import argparse
 import re
 import traceback
 import operator
+import heapq
 import datetime
 import time
 try:
@@ -978,10 +979,24 @@ def apply_ml_scores(localStringScores, utf_set):
     push out a string that the yarGen heuristics would have kept.
     Also updates the global stringScores (used for $x selection and --score comments).
     """
-    strings = list(localStringScores.keys())
-    probs = ml_scorer.predict(strings)
     weight = float(args.ml_weight)
-    for string, prob in zip(strings, probs):
+    max_bonus = 10.0 * weight
+    strings = list(localStringScores.keys())
+    if args.ml_no_prune or args.strings or weight < 0:
+        to_score = strings
+    else:
+        to_score = ml_candidates(localStringScores, max_bonus)
+    probs = dict(zip(to_score, ml_scorer.predict(to_score))) if to_score else {}
+    mlStats["strings"] += len(strings)
+    mlStats["scored"] += len(to_score)
+    for string in strings:
+        prob = probs.get(string)
+        if prob is None:
+            # skipped: it cannot reach the rule; use the score if it is already known
+            # so that the global stringScores stays identical to an unpruned run
+            prob = mlScores.get(string)
+            if prob is None:
+                continue
         bonus = weight * prob * 10.0
         localStringScores[string] += bonus
         mlScores[string] = prob
@@ -989,6 +1004,30 @@ def apply_ml_scores(localStringScores, utf_set):
         stringScores[original_string] = localStringScores[string]
         if args.trace:
             print("ML: %.3f (+%.2f) %s" % (prob, bonus, string))
+
+
+def ml_candidates(localStringScores, max_bonus):
+    """
+    yarML: strings whose ML bonus can change the generated rules. The bonus is in
+    [0, max_bonus], so a string is skipped only when, whatever its bonus,
+      - it cannot reach the first strings_per_rule positions: its score + max_bonus is
+        below the score of the strings_per_rule-th best string *before* any bonus
+        (bonuses only raise those), and
+      - it cannot change its -z membership: it is already >= z, or still < z with
+        the full bonus.
+    The rules are therefore identical to scoring every string (--ml-no-prune).
+    """
+    k = strings_per_rule
+    if len(localStringScores) <= k:
+        return list(localStringScores)
+    kth = heapq.nlargest(k, localStringScores.values())[-1]
+    z_filter = not args.noscorefilter and not args.inverse
+    z = int(args.z)
+    candidates = []
+    for string, score in localStringScores.items():
+        if score + max_bonus >= kth or (z_filter and z - max_bonus <= score < z):
+            candidates.append(string)
+    return candidates
 
 
 def generate_general_condition(file_info):
@@ -1990,6 +2029,10 @@ def processSampleDir(targetDir):
         if not nosuper:
             print("[=] Generated %s SUPER rules." % str(super_rule_count))
         print("[=] All rules written to %s" % args.o)
+    if ml_scorer is not None and mlStats["strings"]:
+        print("[=] ML: scored %d of %d string evaluations (%.1f%%), %d distinct strings" % (
+            mlStats["scored"], mlStats["strings"], 100.0 * mlStats["scored"] / mlStats["strings"],
+            len(mlScores)))
 
 
 def emptyFolder(dir):
@@ -2188,6 +2231,9 @@ if __name__ == '__main__':
     group_ml.add_argument('--ml-engine', dest='ml_engine', choices=['auto', 'numpy', 'tensorflow'], default='auto',
                           help='Inference engine: numpy needs no TensorFlow and reads any Keras 2 .h5; '
                                'auto tries numpy and falls back to TensorFlow (default=auto)')
+    group_ml.add_argument('--ml-no-prune', dest='ml_no_prune', action='store_true', default=False,
+                          help='Score every string with the model, also those that cannot reach a rule '
+                               '(slower, same rules; for checks)')
 
     group_inverse = parser.add_argument_group('Inverse Mode (unstable)')
     group_inverse.add_argument('--inverse', help=argparse.SUPPRESS, action='store_true', default=False)
@@ -2231,6 +2277,7 @@ Recommended command line:
     # yarML string scorer (only imported with --ml, so TensorFlow stays optional)
     ml_scorer = None
     mlScores = {}
+    mlStats = {"strings": 0, "scored": 0}
     if args.ml and args.m:
         try:
             from yarml import StringScorer, StringScorerError

@@ -29,6 +29,7 @@ import re
 import sys
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Iterable, List, Optional, Set
 
 try:
@@ -109,19 +110,44 @@ def rule_source_count(rules) -> Dict[str, int]:
 
 
 # ---------------------------------------------------------------------- scan
-def scan(rules, paths: Iterable[str], timeout: int = 60, progress: str = "") -> Dict[str, List[str]]:
-    """path -> list of matching rule identifiers. Unreadable files map to None."""
-    results = {}
+def default_threads() -> int:
+    return max(1, min(8, os.cpu_count() or 1))
+
+
+def _match(rules, path, timeout):
+    try:
+        return [m.rule for m in rules.match(path, timeout=timeout)]
+    except yara.Error:
+        return None
+
+
+def scan(rules, paths: Iterable[str], timeout: int = 60, progress: str = "",
+         threads: int = 1) -> Dict[str, List[str]]:
+    """path -> list of matching rule identifiers. Unreadable files map to None.
+
+    yara-python releases the GIL while scanning and compiled rules can be shared by
+    threads, so threads > 1 scans files in parallel (same results, in input order)."""
     paths = list(paths)
     t0 = time.time()
-    for i, path in enumerate(paths, 1):
-        try:
-            results[path] = [m.rule for m in rules.match(path, timeout=timeout)]
-        except yara.Error:
-            results[path] = None
+
+    def report(i):
         if progress and (i % 500 == 0 or i == len(paths)):
             print("[+] %s: scanned %d/%d files (%.0fs)" % (progress, i, len(paths), time.time() - t0))
-    return results
+
+    if threads <= 1 or len(paths) < 2:
+        results = {}
+        for i, path in enumerate(paths, 1):
+            results[path] = _match(rules, path, timeout)
+            report(i)
+        return results
+
+    found = {}
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        futures = {pool.submit(_match, rules, path, timeout): path for path in paths}
+        for i, fut in enumerate(as_completed(futures), 1):
+            found[futures[fut]] = fut.result()
+            report(i)
+    return {path: found[path] for path in paths}
 
 
 # ------------------------------------------------------------------ evaluate
@@ -130,15 +156,16 @@ def evaluate(rules_path: str,
              goodware: List[str],
              train_hash_family: Optional[Dict[str, str]] = None,
              timeout: int = 60,
-             verbose: bool = True) -> dict:
+             verbose: bool = True,
+             threads: int = 1) -> dict:
     rules = compile_rules(rules_path)
     rule_ids = [r.identifier for r in rules]
     sources = rule_source_count(rules)
     fams_by_rule = rule_families(rules, train_hash_family or {})
     family_aware = bool(train_hash_family)
 
-    mal_hits = scan(rules, malware.keys(), timeout, "malware" if verbose else "")
-    good_hits = scan(rules, goodware, timeout, "goodware" if verbose else "")
+    mal_hits = scan(rules, malware.keys(), timeout, "malware" if verbose else "", threads)
+    good_hits = scan(rules, goodware, timeout, "goodware" if verbose else "", threads)
 
     # ---- per family
     per_family = defaultdict(lambda: {"samples": 0, "detected_any": 0, "detected_own": 0,
@@ -244,6 +271,8 @@ def main(argv=None):
     p.add_argument("--train-corpus", help="Corpus the rules were generated from, to map rules to families")
     p.add_argument("--max-size", type=int, default=20, help="Skip files larger than N MB (default 20)")
     p.add_argument("--timeout", type=int, default=60, help="YARA timeout per file in seconds")
+    p.add_argument("--threads", type=int, default=default_threads(),
+                   help="Files scanned in parallel (default: CPU count, max 8)")
     p.add_argument("-o", "--output", help="Write the full report as JSON")
     args = p.parse_args(argv)
 
@@ -254,7 +283,7 @@ def main(argv=None):
     if args.train_corpus:
         train_map = hash_families(collect_corpus(args.train_corpus, max_size))
 
-    report = evaluate(args.rules, malware, goodware, train_map, args.timeout)
+    report = evaluate(args.rules, malware, goodware, train_map, args.timeout, threads=args.threads)
     print(format_summary(os.path.basename(args.rules), report["summary"]))
     if args.output:
         with open(args.output, "w", encoding="utf-8") as f:
