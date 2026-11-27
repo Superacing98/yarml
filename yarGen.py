@@ -2141,7 +2141,8 @@ if __name__ == '__main__':
     group_ml.add_argument('--ml', action='store_true', default=False,
                           help='Add an ML bonus to the string scores (requires TensorFlow)')
     group_ml.add_argument('--ml-model', dest='ml_model', metavar='bundle.json',
-                          default='./model/string_scorer_cnn_v2_16GB.json',
+                          default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                               'model', 'string_scorer_cnn_v2_16GB.json'),
                           help='ML scorer bundle: model + tokenizer + preprocessing '
                                '(default=./model/string_scorer_cnn_v2_16GB.json)')
     group_ml.add_argument('--ml-weight', dest='ml_weight', metavar='weight', type=float, default=1.0,

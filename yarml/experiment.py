@@ -1,0 +1,252 @@
+"""Compare yarGen configurations (baseline vs ML) on a held-out split.
+
+    corpus/<family>/<samples>   malware, one sub-folder per family
+    goodware dirs               files that must NOT match
+
+Steps
+  1. every family is split into train / test (seeded, by sorted sha256)
+  2. the train files are hard-linked into <out>/train/<family>/ (no extra copy)
+  3. yarGen is run once per configuration on <out>/train
+  4. each rule set is evaluated on the test files (own-family TP) and on the
+     goodware (FP); results go to <out>/report.json and <out>/report.md
+
+Example
+  python -m yarml.experiment --corpus D:\\corpus -g "C:\\Program Files" \\
+      --config baseline --config ml:1.0 --config ml:0.5 --out eval_results\\run1
+
+A configuration is "baseline" or "ml:<weight>", optionally followed by extra
+yarGen arguments after a '|', e.g. "ml:1.0|--opcodes -x 35".
+"""
+
+import argparse
+import datetime
+import json
+import os
+import random
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+from . import evaluate as ev
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_YARGEN = os.path.join(PROJECT_ROOT, "yarGen.py")
+
+
+# --------------------------------------------------------------------- split
+def split_corpus(files, test_ratio, seed, min_family_size):
+    """files: {path: family} -> (train, test, skipped_families)"""
+    by_family = {}
+    for path, fam in files.items():
+        by_family.setdefault(fam, []).append(path)
+
+    rng = random.Random(seed)
+    train, test, skipped = {}, {}, {}
+    for fam in sorted(by_family):
+        paths = by_family[fam]
+        if len(paths) < min_family_size:
+            skipped[fam] = len(paths)
+            continue
+        keyed = sorted((ev.sha256_file(p), p) for p in paths)  # stable order, independent of names
+        rng.shuffle(keyed)
+        n_test = max(1, int(round(len(keyed) * test_ratio)))
+        n_test = min(n_test, len(keyed) - 1)  # keep at least one training sample
+        for i, (_, p) in enumerate(keyed):
+            (test if i < n_test else train)[p] = fam
+    return train, test, skipped
+
+
+def link_train_set(train, train_dir):
+    if os.path.exists(train_dir):
+        shutil.rmtree(train_dir)
+    for path, fam in train.items():
+        dst_dir = os.path.join(train_dir, fam)
+        os.makedirs(dst_dir, exist_ok=True)
+        dst = os.path.join(dst_dir, os.path.basename(path))
+        if os.path.exists(dst):  # same file name in one family
+            root, ext = os.path.splitext(dst)
+            dst = "%s_%s%s" % (root, ev.sha256_file(path)[:8], ext)
+        try:
+            os.link(path, dst)
+        except OSError:
+            shutil.copy2(path, dst)
+
+
+# ------------------------------------------------------------------- configs
+def parse_config(text):
+    head, _, extra = text.partition("|")
+    head = head.strip()
+    args = shlex.split(extra.strip(), posix=False) if extra.strip() else []
+    suffix = ""
+    if args:
+        suffix = "_" + re.sub(r"[^A-Za-z0-9.]+", "_", " ".join(args)).strip("_")
+    if head == "baseline":
+        return {"name": "baseline" + suffix, "args": args}
+    if head.startswith("ml:"):
+        weight = float(head[3:])
+        return {"name": "ml_w%s%s" % (head[3:], suffix), "args": ["--ml", "--ml-weight", str(weight)] + args}
+    raise SystemExit("[E] invalid --config '%s' (use baseline or ml:<weight>)" % text)
+
+
+def run_yargen(python, yargen, train_dir, rules_out, args, log_path, cwd):
+    cmd = [python, yargen, "-m", train_dir, "-o", rules_out, "--score"] + args
+    t0 = time.time()
+    with open(log_path, "w", encoding="utf-8", errors="replace") as log:
+        log.write("$ %s\n\n" % " ".join(cmd))
+        log.flush()
+        proc = subprocess.run(cmd, cwd=cwd, stdout=log, stderr=subprocess.STDOUT)
+    return proc.returncode, time.time() - t0, cmd
+
+
+# -------------------------------------------------------------------- report
+def write_markdown(path, meta, results, skipped):
+    def pct(v):
+        return "-" if v is None else "%.1f%%" % (100 * v)
+
+    lines = ["# yarML evaluation", "",
+             "- date: %s" % meta["date"],
+             "- corpus: `%s` - families: %d - train files: %d - test files: %d" % (
+                 meta["corpus"], meta["families"], meta["train_files"], meta["test_files"]),
+             "- goodware: %s - files: %d" % (", ".join("`%s`" % g for g in meta["goodware"]),
+                                              meta["goodware_files"]),
+             "- split: test ratio %.2f, seed %d" % (meta["test_ratio"], meta["seed"]), ""]
+    if skipped:
+        lines += ["Families skipped (fewer than %d samples): %s" % (
+            meta["min_family_size"], ", ".join("%s (%d)" % kv for kv in sorted(skipped.items()))), ""]
+
+    lines += ["## Summary", "",
+              "| config | rules | super | test detection (own family) | test detection (any) | "
+              "macro family recall | FP files | FP rate | rules with FP |",
+              "|---|---|---|---|---|---|---|---|---|"]
+    for name, res in results.items():
+        if "error" in res:
+            lines.append("| %s | yarGen failed (exit %s), see %s | | | | | | | |" % (
+                name, res["error"], res["log"]))
+            continue
+        s = res["summary"]
+        lines.append("| %s | %d | %d | %s | %s | %s | %d | %s | %d |" % (
+            name, s["rules"], s["super_rules"], pct(s["detection_rate_own_family"]),
+            pct(s["detection_rate_any"]), pct(s["macro_family_recall"]), s["fp_files"],
+            pct(s["fp_rate"]), s["rules_with_fp"]))
+
+    ok = {n: r for n, r in results.items() if "error" not in r}
+    if ok:
+        families = sorted({f for r in ok.values() for f in r["per_family"]})
+        lines += ["", "## Test recall per family (own-family rules)", "",
+                  "| family | test files | " + " | ".join(ok) + " |",
+                  "|---|---|" + "---|" * len(ok)]
+        for fam in families:
+            n = next((r["per_family"][fam]["samples"] for r in ok.values() if fam in r["per_family"]), 0)
+            cells = [pct(r["per_family"].get(fam, {}).get("recall_own")) for r in ok.values()]
+            lines.append("| %s | %d | %s |" % (fam, n, " | ".join(cells)))
+
+        lines += ["", "## False positives", ""]
+        for name, r in ok.items():
+            lines.append("**%s**: %d files" % (name, len(r["fp_files"])))
+            for fp in r["fp_files"][:20]:
+                lines.append("- `%s` <- %s" % (fp["file"], ", ".join(fp["rules"][:5])))
+            if len(r["fp_files"]) > 20:
+                lines.append("- ... (%d more, see report.json)" % (len(r["fp_files"]) - 20))
+            lines.append("")
+
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+# ----------------------------------------------------------------------- cli
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Compare yarGen configurations on a held-out split")
+    p.add_argument("--corpus", required=True, help="Malware corpus, one sub-folder per family")
+    p.add_argument("-g", "--goodware", action="append", required=True, help="Goodware dir (repeatable)")
+    p.add_argument("--out", required=True, help="Output directory")
+    p.add_argument("--config", action="append", default=None,
+                   help="baseline | ml:<weight>, optional '|<extra yarGen args>' (repeatable). "
+                        "Default: baseline and ml:1.0")
+    p.add_argument("--yargen-args", default="", help="Extra arguments for every yarGen run")
+    p.add_argument("--test-ratio", type=float, default=0.3)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--min-family-size", type=int, default=2)
+    p.add_argument("--max-size", type=int, default=10, help="Skip files larger than N MB (default 10, as yarGen)")
+    p.add_argument("--timeout", type=int, default=60, help="YARA timeout per file in seconds")
+    p.add_argument("--yargen", default=DEFAULT_YARGEN, help="Path to yarGen.py")
+    p.add_argument("--yargen-cwd", default=None,
+                   help="Working dir for yarGen, must contain ./dbs (default: the yarGen.py folder)")
+    p.add_argument("--python", default=sys.executable, help="Python used to run yarGen")
+    p.add_argument("--keep-train", action="store_true", help="Keep the hard-linked train set in <out>/train")
+    args = p.parse_args(argv)
+
+    if args.test_ratio <= 0 or args.test_ratio >= 1:
+        raise SystemExit("[E] --test-ratio must be between 0 and 1")
+    configs = [parse_config(c) for c in (args.config or ["baseline", "ml:1.0"])]
+    names = [c["name"] for c in configs]
+    if len(set(names)) != len(names):
+        raise SystemExit("[E] duplicate configurations: %s" % ", ".join(names))
+    common = shlex.split(args.yargen_args, posix=False) if args.yargen_args else []
+
+    out = os.path.abspath(args.out)
+    os.makedirs(out, exist_ok=True)
+    max_size = args.max_size * 1024 * 1024
+    yargen_cwd = os.path.abspath(args.yargen_cwd or os.path.dirname(os.path.abspath(args.yargen)))
+    if not os.path.isdir(os.path.join(yargen_cwd, "dbs")):
+        raise SystemExit("[E] %s has no dbs/ folder: run 'python yarGen.py --update' there first "
+                         "or pass --yargen-cwd" % yargen_cwd)
+
+    print("[+] Reading corpus %s ..." % args.corpus)
+    corpus = ev.collect_corpus(args.corpus, max_size)
+    train, test, skipped = split_corpus(corpus, args.test_ratio, args.seed, args.min_family_size)
+    if not train or not test:
+        raise SystemExit("[E] Not enough samples: need families with at least %d files" % args.min_family_size)
+    print("[+] Families: %d  train: %d  test: %d  skipped families: %d" % (
+        len(set(train.values())), len(train), len(test), len(skipped)))
+
+    goodware = [f for g in args.goodware for f in ev.iter_files(g, max_size)]
+    print("[+] Goodware files: %d" % len(goodware))
+
+    train_hash_family = ev.hash_families(train)
+    with open(os.path.join(out, "split.json"), "w", encoding="utf-8") as f:
+        json.dump({"train": {ev.sha256_file(p): fam for p, fam in train.items()},
+                   "test": {ev.sha256_file(p): fam for p, fam in test.items()},
+                   "skipped_families": skipped}, f, indent=2)
+
+    train_dir = os.path.join(out, "train")
+    link_train_set(train, train_dir)
+
+    results = {}
+    try:
+        for cfg in configs:
+            name = cfg["name"]
+            rules_path = os.path.join(out, "%s.yar" % name)
+            log_path = os.path.join(out, "%s.yargen.log" % name)
+            print("[+] [%s] running yarGen ... (log: %s)" % (name, log_path))
+            code, secs, cmd = run_yargen(args.python, args.yargen, train_dir, rules_path,
+                                         cfg["args"] + common, log_path, yargen_cwd)
+            if code != 0 or not os.path.isfile(rules_path):
+                print("[E] [%s] yarGen failed with exit code %s" % (name, code))
+                results[name] = {"error": code, "log": log_path, "command": cmd}
+                continue
+            print("[+] [%s] yarGen done in %.0fs, evaluating ..." % (name, secs))
+            report = ev.evaluate(rules_path, test, goodware, train_hash_family, args.timeout)
+            report["yargen_seconds"] = round(secs, 1)
+            report["command"] = cmd
+            results[name] = report
+            print(ev.format_summary(name, report["summary"]))
+    finally:
+        if not args.keep_train:
+            shutil.rmtree(train_dir, ignore_errors=True)
+
+    meta = {"date": datetime.datetime.now().isoformat(timespec="seconds"),
+            "corpus": os.path.abspath(args.corpus), "goodware": [os.path.abspath(g) for g in args.goodware],
+            "families": len(set(train.values())), "train_files": len(train), "test_files": len(test),
+            "goodware_files": len(goodware), "test_ratio": args.test_ratio, "seed": args.seed,
+            "min_family_size": args.min_family_size, "configs": configs, "yargen_args": common}
+    with open(os.path.join(out, "report.json"), "w", encoding="utf-8") as f:
+        json.dump({"meta": meta, "skipped_families": skipped, "results": results}, f, indent=2)
+    write_markdown(os.path.join(out, "report.md"), meta, results, skipped)
+    print("[+] Report: %s" % os.path.join(out, "report.md"))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
