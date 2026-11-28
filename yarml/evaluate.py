@@ -272,6 +272,7 @@ def main(argv=None):
     p.add_argument("-r", "--rules", required=True, help="YARA rule file")
     p.add_argument("-m", "--malware", required=True, help="Malware corpus (sub-folders = families)")
     p.add_argument("-g", "--goodware", action="append", default=[], help="Goodware dir (repeatable)")
+    p.add_argument("--goodware-split", help="JSON from yarml.goodware_split: add its 'eval' half")
     p.add_argument("--train-corpus", help="Corpus the rules were generated from, to map rules to families")
     p.add_argument("--max-size", type=int, default=20, help="Skip files larger than N MB (default 20)")
     p.add_argument("--timeout", type=int, default=60, help="YARA timeout per file in seconds")
@@ -283,6 +284,9 @@ def main(argv=None):
     max_size = args.max_size * 1024 * 1024
     malware = collect_corpus(args.malware, max_size)
     goodware = [f for g in args.goodware for f in iter_files(g, max_size)]
+    if args.goodware_split:
+        from .goodware_split import load_eval_files
+        goodware += load_eval_files(args.goodware_split, max_size)
     train_map = None
     if args.train_corpus:
         train_map = hash_families(collect_corpus(args.train_corpus, max_size))

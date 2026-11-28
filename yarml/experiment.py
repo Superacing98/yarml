@@ -14,6 +14,9 @@ Example
   python -m yarml.experiment --corpus D:\\corpus -g "C:\\Program Files" \\
       --config baseline --config ml:1.0 --config ml:0.5 --out eval_results\\run1
 
+With a goodware database built from part of the goodware (yarml.build_opcode_db),
+pass --goodware-split instead of -g so that FP are counted on the other part only.
+
 A configuration is "baseline" or "ml:<weight>", optionally followed by extra
 yarGen arguments after a '|', e.g. "ml:1.0|--opcodes -x 35" or
 "ml:1.0|--ml-mode signed --ml-model model\\string_scorer_v3.json".
@@ -32,6 +35,7 @@ import sys
 import time
 
 from . import evaluate as ev
+from .goodware_split import load_eval_files
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_YARGEN = os.path.join(PROJECT_ROOT, "yarGen.py")
@@ -165,7 +169,9 @@ def write_markdown(path, meta, results, skipped):
 def main(argv=None):
     p = argparse.ArgumentParser(description="Compare yarGen configurations on a held-out split")
     p.add_argument("--corpus", required=True, help="Malware corpus, one sub-folder per family")
-    p.add_argument("-g", "--goodware", action="append", required=True, help="Goodware dir (repeatable)")
+    p.add_argument("-g", "--goodware", action="append", default=[], help="Goodware dir (repeatable)")
+    p.add_argument("--goodware-split", help="JSON from yarml.goodware_split: FP are measured on its 'eval' "
+                                            "half only (use it when a goodware DB was built from the other half)")
     p.add_argument("--out", required=True, help="Output directory")
     p.add_argument("--config", action="append", default=None,
                    help="baseline | ml:<weight>, optional '|<extra yarGen args>' (repeatable). "
@@ -188,6 +194,8 @@ def main(argv=None):
     p.add_argument("--keep-train", action="store_true", help="Keep the hard-linked train set in <out>/train")
     args = p.parse_args(argv)
 
+    if not args.goodware and not args.goodware_split:
+        raise SystemExit("[E] give the goodware with -g and/or --goodware-split")
     if args.test_ratio <= 0 or args.test_ratio >= 1:
         raise SystemExit("[E] --test-ratio must be between 0 and 1")
     configs = [parse_config(c) for c in (args.config or ["baseline", "ml:1.0"])]
@@ -233,6 +241,8 @@ def main(argv=None):
         len(set(train.values())), len(train), len(test), len(skipped)))
 
     goodware = [f for g in args.goodware for f in ev.iter_files(g, max_size)]
+    if args.goodware_split:
+        goodware += load_eval_files(args.goodware_split, max_size)
     print("[+] Goodware files: %d" % len(goodware))
 
     train_hash_family = ev.hash_families(train)
@@ -280,7 +290,9 @@ def main(argv=None):
             shutil.rmtree(train_dir, ignore_errors=True)
 
     meta = {"date": datetime.datetime.now().isoformat(timespec="seconds"),
-            "corpus": os.path.abspath(args.corpus), "goodware": [os.path.abspath(g) for g in args.goodware],
+            "corpus": os.path.abspath(args.corpus),
+            "goodware": [os.path.abspath(g) for g in args.goodware] +
+                        (["eval half of %s" % os.path.abspath(args.goodware_split)] if args.goodware_split else []),
             "families": len(set(train.values())), "train_files": len(train), "test_files": len(test),
             "goodware_files": len(goodware), "test_ratio": args.test_ratio, "seed": args.seed,
             "min_family_size": args.min_family_size, "configs": configs, "yargen_args": common}
