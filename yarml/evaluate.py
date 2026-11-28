@@ -235,7 +235,11 @@ def evaluate(rules_path: str,
         s["recall_any"] = _ratio(s["detected_any"], valid)
         s["recall_own"] = _ratio(s["detected_own"], valid) if family_aware else None
 
-    return {"summary": summary, "per_family": dict(per_family), "per_rule": per_rule, "fp_files": fp_files}
+    # every malware file with the rules that hit it: lets rule filters be evaluated
+    # offline (detection after dropping rules) without scanning again
+    malware_hits = [{"file": path, "family": fam, "rules": mal_hits[path]} for path, fam in malware.items()]
+    return {"summary": summary, "per_family": dict(per_family), "per_rule": per_rule, "fp_files": fp_files,
+            "malware_hits": malware_hits}
 
 
 def _ratio(a, b):

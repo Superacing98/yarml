@@ -15,7 +15,8 @@ Example
       --config baseline --config ml:1.0 --config ml:0.5 --out eval_results\\run1
 
 A configuration is "baseline" or "ml:<weight>", optionally followed by extra
-yarGen arguments after a '|', e.g. "ml:1.0|--opcodes -x 35".
+yarGen arguments after a '|', e.g. "ml:1.0|--opcodes -x 35" or
+"ml:1.0|--ml-mode signed --ml-model model\\string_scorer_v3.json".
 """
 
 import argparse

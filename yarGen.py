@@ -974,18 +974,18 @@ def filter_string_set(string_set):
 
 def apply_ml_scores(localStringScores, utf_set):
     """
-    yarML: adds an ML bonus in [0, 10 * --ml-weight] to the yarGen score of every string.
-    The bonus is additive and never negative, so the model can promote strings but cannot
-    push out a string that the yarGen heuristics would have kept.
+    yarML: adds an ML bonus to the yarGen score of every string (see ml_bonus):
+      --ml-mode bonus   [0, 10 * --ml-weight]: promotes strings, never pushes one out
+      --ml-mode signed  [-10w, +10w]: strings rated below 0.5 lose points, can drop
+                        under -z and so out of rules and super rules
     Also updates the global stringScores (used for $x selection and --score comments).
     """
     weight = float(args.ml_weight)
-    max_bonus = 10.0 * weight
     strings = list(localStringScores.keys())
     if args.ml_no_prune or args.strings or weight < 0:
         to_score = strings
     else:
-        to_score = ml_candidates(localStringScores, max_bonus)
+        to_score = ml_candidates(localStringScores, *ml_bonus_range(weight))
     probs = dict(zip(to_score, ml_scorer.predict(to_score))) if to_score else {}
     mlStats["strings"] += len(strings)
     mlStats["scored"] += len(to_score)
@@ -997,25 +997,42 @@ def apply_ml_scores(localStringScores, utf_set):
             prob = mlScores.get(string)
             if prob is None:
                 continue
-        bonus = weight * prob * 10.0
+        bonus = ml_bonus(prob, weight)
         localStringScores[string] += bonus
         mlScores[string] = prob
         original_string = "UTF16LE:%s" % string if string in utf_set else string
         stringScores[original_string] = localStringScores[string]
         if args.trace:
-            print("ML: %.3f (+%.2f) %s" % (prob, bonus, string))
+            print("ML: %.3f (%+.2f) %s" % (prob, bonus, string))
 
 
-def ml_candidates(localStringScores, max_bonus):
+def ml_bonus_range(weight):
+    """yarML: (lowest, highest) ML bonus for --ml-mode."""
+    if args.ml_mode == "signed":
+        return -10.0 * weight, 10.0 * weight
+    return 0.0, 10.0 * weight
+
+
+def ml_bonus(prob, weight):
+    """bonus: 10*w*p in [0, 10w]; signed: 10*w*(2p-1) in [-10w, 10w], so strings the
+    model rates below 0.5 lose points and can fall under -z (and out of super rules)."""
+    if args.ml_mode == "signed":
+        return weight * 10.0 * (2.0 * prob - 1.0)
+    return weight * 10.0 * prob
+
+
+def ml_candidates(localStringScores, lo, hi):
     """
     yarML: strings whose ML bonus can change the generated rules. The bonus is in
-    [0, max_bonus], so a string is skipped only when, whatever its bonus,
-      - it cannot reach the first strings_per_rule positions: its score + max_bonus is
-        below the score of the strings_per_rule-th best string *before* any bonus
-        (bonuses only raise those), and
-      - it cannot change its -z membership: it is already >= z, or still < z with
-        the full bonus.
-    The rules are therefore identical to scoring every string (--ml-no-prune).
+    [lo, hi] (hi >= 0), so a string is skipped only when, whatever its bonus,
+      - it cannot reach the first strings_per_rule positions: even with the highest
+        bonus it stays below the strings_per_rule-th best score with the lowest
+        bonus (score + hi < kth + lo), and
+      - it cannot change its -z membership: it is >= z even with the lowest bonus,
+        or < z even with the highest.
+    A skipped string keeps its heuristic score, which is then below every string
+    that can reach a rule and on the right side of z: the rules are identical to
+    scoring every string (--ml-no-prune).
     """
     k = strings_per_rule
     if len(localStringScores) <= k:
@@ -1023,9 +1040,10 @@ def ml_candidates(localStringScores, max_bonus):
     kth = heapq.nlargest(k, localStringScores.values())[-1]
     z_filter = not args.noscorefilter and not args.inverse
     z = int(args.z)
+    span = hi - lo
     candidates = []
     for string, score in localStringScores.items():
-        if score + max_bonus >= kth or (z_filter and z - max_bonus <= score < z):
+        if score + span >= kth or (z_filter and z - hi <= score < z - lo):
             candidates.append(string)
     return candidates
 
@@ -2236,6 +2254,9 @@ if __name__ == '__main__':
                                '(default=./model/string_scorer_cnn_v2_16GB.json)')
     group_ml.add_argument('--ml-weight', dest='ml_weight', metavar='weight', type=float, default=1.0,
                           help='Max ML bonus is 10 * weight points; 0 disables the effect (default=1.0)')
+    group_ml.add_argument('--ml-mode', dest='ml_mode', choices=['bonus', 'signed'], default='bonus',
+                          help='bonus: add 10*w*p (never negative); signed: add 10*w*(2p-1), so strings '
+                               'the model rates below 0.5 lose points (default=bonus)')
     group_ml.add_argument('--ml-batch', dest='ml_batch', metavar='size', type=int, default=1024,
                           help='Prediction batch size (default=1024)')
     group_ml.add_argument('--ml-engine', dest='ml_engine', choices=['auto', 'numpy', 'tensorflow'], default='auto',
@@ -2298,8 +2319,9 @@ Recommended command line:
             print("[+] Loading ML string scorer from %s ..." % args.ml_model)
             ml_scorer = StringScorer(get_abs_path(args.ml_model), batch_size=args.ml_batch,
                                      engine=args.ml_engine)
-            print("[+] ML string scorer ready: %s - max bonus %.1f points" %
-                  (ml_scorer.describe(), 10.0 * args.ml_weight))
+            lo, hi = ml_bonus_range(args.ml_weight)
+            print("[+] ML string scorer ready: %s - mode %s, bonus %+.1f..%+.1f points" %
+                  (ml_scorer.describe(), args.ml_mode, lo, hi))
         except StringScorerError as e:
             print("[E] Cannot load the ML string scorer: %s" % e)
             sys.exit(1)
