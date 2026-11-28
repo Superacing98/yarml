@@ -55,7 +55,57 @@ def shorten_description(value):
         if len(", ".join(shown + [name])) > MAX_DESCRIPTION:
             break
         shown.append(name)
+    if len(shown) == len(names):  # the whole list fits: nothing to cut
+        return value
     return "%s%s%s ... (+%d more files)" % (head, sep, ", ".join(shown), len(names) - len(shown))
+
+
+STRING_DEF_RE = re.compile(r"^\s+\$(\w+)\s*=\s*")
+EMPTY_STRING_RE = re.compile(r'^\s+\$\w+\s*=\s*""')
+STRING_REF_RE = re.compile(r"[$#@!](\w*)(\*?)")
+
+
+def _fix_rule(block):
+    """Drop empty strings and strings the condition never uses. -> (block, removed)"""
+    try:
+        cond_at = next(k for k, l in enumerate(block) if l.strip() == "condition:")
+    except StopIteration:
+        return block, 0
+    condition = " ".join(block[cond_at + 1:])
+    uses_them = re.search(r"\bthem\b", condition) is not None
+    exact, prefixes = set(), []
+    for name, star in STRING_REF_RE.findall(condition):
+        (prefixes.append(name) if star else exact.add(name))
+    out, removed = [], 0
+    for k, line in enumerate(block):
+        m = STRING_DEF_RE.match(line) if k < cond_at else None
+        if m:
+            sid = m.group(1)
+            used = uses_them or sid in exact or any(sid.startswith(p) for p in prefixes)
+            if EMPTY_STRING_RE.match(line) or not used:
+                removed += 1
+                continue
+        out.append(line)
+    return out, removed
+
+
+def drop_bad_strings(lines):
+    """Rule-level repairs (yarGen bugs: "" after cutting a string of backslashes, the
+    string at the -rc limit left unreferenced). -> (lines, removed)"""
+    out, removed, i = [], 0, 0
+    while i < len(lines):
+        if RULE_RE.match(lines[i].rstrip("\r")):
+            j = i
+            while j < len(lines) and lines[j].rstrip("\r") != "}":
+                j += 1
+            block, n = _fix_rule(lines[i:j + 1])
+            out.extend(block)
+            removed += n
+            i = j + 1
+        else:
+            out.append(lines[i])
+            i += 1
+    return out, removed
 
 
 def fix_text(text):
@@ -83,12 +133,14 @@ def fix_text(text):
             taken.add(name)
             new = m.group(1) + name + m.group(3)
         m = DESCRIPTION_RE.match(new)
-        if m and len(m.group(2)) > MAX_DESCRIPTION:  # YARA strings: ~8 KB max
+        # YARA strings: ~8 KB max (skip lists yarGen already shortened)
+        if m and len(m.group(2)) > MAX_DESCRIPTION and not m.group(2).endswith(" more files)"):
             new = m.group(1) + shorten_description(m.group(2)) + m.group(3)
         if new != body:
             changed += 1
         out.append(new + line[len(body):])
-    return "\n".join(out), changed
+    out, removed = drop_bad_strings(out)
+    return "\n".join(out), changed + removed
 
 
 def fix_file(path):

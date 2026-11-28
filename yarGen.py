@@ -1651,13 +1651,23 @@ def get_rule_strings(string_elements, opcode_elements):
             string = string[:args.s].rstrip("\\")
             # not fullword anymore
             is_fullword = False
+            # a string made only of backslashes is cut to "" (YARA: empty string)
+            if not string:
+                continue
+        is_high = float(stringScores[initial_string]) > score_highly_specific
+        # The string written at the -rc limit is not counted in string_rule_count (as in
+        # upstream yarGen). If it is the only $s string, the condition becomes
+        # "1 of ($x*)" and YARA rejects it as unreferenced: leave it out.
+        if (i + 1) >= strings_per_rule and not is_high \
+                and high_scoring_strings > 0 and high_scoring_strings == string_rule_count:
+            break
         # Show as fullword
         if is_fullword:
             fullword = " fullword"
         string = escape_control_chars(string)
 
         # Now compose the rule line
-        if float(stringScores[initial_string]) > score_highly_specific:
+        if is_high:
             high_scoring_strings += 1
             rule_strings += "      $x%s = \"%s\"%s%s%s%s%s%s%s%s\n" % (
             str(i + 1), string, fullword, enc, base64comment, reversedComment, pestudio_comment, score_comment,
