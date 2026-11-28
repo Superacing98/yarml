@@ -92,6 +92,19 @@ def parse_sample_dir(dir, notRecursive=False, generateInfo=False, onlyRelevantEx
     file_info = {}
     known_sha1sums = []
 
+    if use_opcodes and args.opcodes_mode == "capstone":
+        todo = []
+        for filePath in get_files(dir, notRecursive):
+            if onlyRelevantExtensions and os.path.splitext(filePath)[1].lower() not in RELEVANT_EXTENSIONS:
+                continue
+            try:
+                if os.stat(filePath).st_size > (args.fs * 1024 * 1024):
+                    continue
+            except OSError:
+                continue
+            todo.append(filePath)
+        precompute_cap_opcodes(todo)
+
     for filePath in get_files(dir, notRecursive):
         try:
             print("[+] Processing %s ..." % filePath)
@@ -133,7 +146,7 @@ def parse_sample_dir(dir, notRecursive=False, generateInfo=False, onlyRelevantEx
             opcodes = []
             if use_opcodes:
                 print("[-] Extracting OpCodes: %s" % filePath)
-                opcodes = extract_opcodes(fileData)
+                opcodes = extract_opcodes(fileData, filePath)
 
             # Add sha256 value
             if generateInfo:
@@ -317,7 +330,9 @@ def extract_strings(fileData) -> list[str]:
     return cleaned_strings
 
 
-def extract_opcodes(fileData) -> list[str]:
+def extract_opcodes(fileData, filePath=None) -> list[str]:
+    if args.opcodes_mode == "capstone":
+        return extract_cap_opcodes(fileData, filePath)
     # Opcode list
     opcodes = []
 
@@ -357,6 +372,55 @@ def extract_opcodes(fileData) -> list[str]:
         pass
 
     return opcodes
+
+
+# Capstone opcodes (yarml.opcode_extractor) ------------------------------------
+# Patterns are YARA hex strings with wildcards ("8B 45 08 E8 ?? ?? ?? ??"). The
+# goodware database (yarml.build_opcode_db) stores 64-bit hashes of the patterns
+# and the extraction parameters, which are reused here so both always agree.
+def cap_params():
+    meta = cap_db["meta"]
+    return meta["window"], meta["sample"], meta["max_code"]
+
+
+def precompute_cap_opcodes(paths):
+    """Disassemble the samples in parallel (about 1-2 s per file in one process)."""
+    from concurrent.futures import ProcessPoolExecutor
+    window, sample, max_code = cap_params()
+    tasks = [(p, window, sample, max_code) for p in paths]
+    workers = max(1, min(args.opcodes_workers, len(tasks)))
+    print("[+] Extracting Capstone opcodes from %d files with %d processes ..." % (len(tasks), workers))
+    t0 = time.time()
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        for i, (path, patterns) in enumerate(pool.map(cap_opcode_module.file_patterns, tasks, chunksize=2), 1):
+            cap_precomputed[path] = patterns
+            if i % 200 == 0 or i == len(tasks):
+                print("[+] Opcodes: %d/%d files (%.0fs)" % (i, len(tasks), time.time() - t0))
+
+
+def extract_cap_opcodes(fileData, filePath=None) -> list[str]:
+    """Capstone patterns of a sample that are not in the goodware database. At most
+    --opcodes-max patterns are kept: those with the smallest hash, a choice that
+    depends only on the content, so samples sharing code keep the same patterns."""
+    patterns = cap_precomputed.pop(filePath, None) if filePath else None
+    if patterns is None:
+        patterns = cap_opcode_module.extract_patterns(fileData, *cap_params())
+    if not patterns:
+        return []
+    hashes = [cap_opcode_module.pattern_hash(p) for p in patterns]
+    good = cap_db_module.lookup(cap_db["hashes"], cap_db["counts"], hashes)
+    kept = sorted((h, p) for h, p, g in zip(hashes, patterns, good) if g == 0)
+    cap_stats["patterns"] += len(patterns)
+    cap_stats["goodware"] += len(patterns) - len(kept)
+    return [p for _, p in kept[:args.opcodes_max]]
+
+
+def rank_cap_opcodes(opcodes) -> list[str]:
+    """Best -n patterns: found in more training samples first (more likely to be
+    shared by the family), then more fixed bytes, then text (deterministic)."""
+    ranked = sorted(set(opcodes), key=lambda p: (-cap_opcode_counts.get(p, 1),
+                                                  -cap_opcode_module.fixed_bytes(p), p))
+    return ranked[:int(args.n)]
 
 
 def get_pe_info(fileData: bytes) -> tuple[str, list[str]]:
@@ -402,6 +466,7 @@ def sample_string_evaluation(string_stats, opcode_stats, file_info):
     for opcode in opcode_stats:
         # If string occurs not too often in sample files
         if opcode_stats[opcode]["count"] < 10:
+            cap_opcode_counts[opcode] = opcode_stats[opcode]["count"]
             # If string list in file dictionary not yet exists
             for filePath in opcode_stats[opcode]["files"]:
                 if filePath in file_opcodes:
@@ -509,6 +574,8 @@ def sample_string_evaluation(string_stats, opcode_stats, file_info):
 
 
 def filter_opcode_set(opcode_set: list[str]) -> list[str]:
+    if args.opcodes_mode == "capstone":  # goodware patterns are already removed
+        return rank_cap_opcodes(opcode_set)
     # Preferred Opcodes
     pref_opcodes = [' 34 ', 'ff ff ff ']
 
@@ -1159,12 +1226,21 @@ def generate_rules(file_strings, file_opcodes, super_rules, file_info, inverse_s
     inverse_rule_count = 0
     super_rule_count = 0
     pe_module_necessary = False
+    cap_mode = use_opcodes and args.opcodes_mode == "capstone"
+    cap_candidates = {}
 
     if not args.inverse:
         # PROCESS SIMPLE RULES ----------------------------------------------------
         print("[+] Generating Simple Rules ...")
         # Apply intelligent filters
         print("[-] Applying intelligent filters to string findings ...")
+        # Capstone mode: also files without strings get a rule if they have opcodes,
+        # and super rules use the opcodes shared by all their files, so the
+        # unfiltered candidates are kept
+        if cap_mode:
+            cap_candidates = {f: set(ops) for f, ops in file_opcodes.items()}
+            for f in file_opcodes:
+                file_strings.setdefault(f, [])
         for filePath in file_strings:
 
             print("[-] Filtering string set for %s ..." % filePath)
@@ -1183,7 +1259,9 @@ def generate_rules(file_strings, file_opcodes, super_rules, file_info, inverse_s
         for filePath in file_strings:
 
             # Skip if there is nothing to do
-            if len(file_strings[filePath]) == 0:
+            if len(file_strings[filePath]) == 0 and cap_mode and file_opcodes.get(filePath):
+                print("[-] No usable strings, creating an opcode-only rule for %s" % filePath)
+            elif len(file_strings[filePath]) == 0:
                 print("[W] Not enough high scoring strings to create a rule. "
                       "(Try -z 0 to reduce the min score or --opcodes to include opcodes) FILE: %s" % filePath)
                 continue
@@ -1332,6 +1410,8 @@ def generate_rules(file_strings, file_opcodes, super_rules, file_info, inverse_s
                     cond_combined = "{0}".format(cond_hs)
                 if opcodes_included:
                     cond_op = " and all of ($op*)"
+                    if string_rule_count == 0:  # opcode-only rule
+                        cond_combined, cond_op = "all of ($op*)", ""
 
                 # Opcodes (if needed)
                 if cond_op or needs_brackets:
@@ -1426,7 +1506,12 @@ def generate_rules(file_strings, file_opcodes, super_rules, file_info, inverse_s
                 rule += "   strings:\n"
 
                 # Adding the opcodes
-                if file_opcodes.get(filePath) is None:
+                if cap_mode:
+                    # patterns found in every file of the super rule (upstream takes the
+                    # opcodes of the last file only, which the other files rarely contain)
+                    shared = set.intersection(*[cap_candidates.get(f, set()) for f in super_rule["files"]])
+                    tmp_file_opcodes = rank_cap_opcodes(shared)
+                elif file_opcodes.get(filePath) is None:
                     tmp_file_opcodes = {}
                 else:
                     tmp_file_opcodes = file_opcodes.get(filePath)
@@ -2057,6 +2142,9 @@ def processSampleDir(targetDir):
         if not nosuper:
             print("[=] Generated %s SUPER rules." % str(super_rule_count))
         print("[=] All rules written to %s" % args.o)
+    if cap_db is not None and cap_stats["patterns"]:
+        print("[=] Capstone opcodes: %d patterns extracted, %d (%.1f%%) found in goodware and dropped" % (
+            cap_stats["patterns"], cap_stats["goodware"], 100.0 * cap_stats["goodware"] / cap_stats["patterns"]))
     if ml_scorer is not None and mlStats["strings"]:
         print("[=] ML: scored %d of %d string evaluations (%.1f%%), %d distinct strings" % (
             mlStats["scored"], mlStats["strings"], 100.0 * mlStats["scored"] / mlStats["strings"],
@@ -2243,6 +2331,22 @@ if __name__ == '__main__':
                                                                                     'scoring strings can be found)')
     group_opcode.add_argument('-n', help='Number of opcodes to add if not enough high scoring string could be found '
                                          '(default=3)', metavar='opcode-num', default=3)
+    group_opcode.add_argument('--opcodes-mode', dest='opcodes_mode', choices=['yargen', 'capstone'],
+                              default='yargen',
+                              help='yargen: first 16 raw bytes after zero runs in the entry point section '
+                                   '(good-opcodes*.db); capstone: disassembled instruction windows with '
+                                   'wildcards (yarml.opcode_extractor, --opcodes-db). Capstone mode also writes '
+                                   'opcode-only rules for samples without usable strings and gives super rules '
+                                   'the opcodes shared by all their files (default=yargen)')
+    group_opcode.add_argument('--opcodes-db', dest='opcodes_db', metavar='file.npz',
+                              default='./dbs/good-capopcodes.npz',
+                              help='Goodware database for --opcodes-mode capstone, from yarml.build_opcode_db '
+                                   '(default=./dbs/good-capopcodes.npz)')
+    group_opcode.add_argument('--opcodes-max', dest='opcodes_max', metavar='N', type=int, default=1000,
+                              help='Capstone mode: candidate patterns kept per sample (default=1000)')
+    group_opcode.add_argument('--opcodes-workers', dest='opcodes_workers', metavar='N', type=int,
+                              default=os.cpu_count() or 1,
+                              help='Capstone mode: processes used to disassemble the samples (default=CPU count)')
 
     group_ml = parser.add_argument_group('Machine Learning (yarML)')
     group_ml.add_argument('--ml', action='store_true', default=False,
@@ -2304,6 +2408,32 @@ Recommended command line:
     use_opcodes = False
     if args.opcodes:
         use_opcodes = True
+
+    # Capstone opcodes: extractor + goodware database (yarml.build_opcode_db)
+    cap_db = None
+    cap_precomputed = {}
+    cap_opcode_counts = {}
+    cap_stats = {"patterns": 0, "goodware": 0}
+    if use_opcodes and args.opcodes_mode == "capstone" and args.g:
+        print("[E] -g with --opcodes-mode capstone is not supported: build the goodware opcode database "
+              "with python -m yarml.build_opcode_db")
+        sys.exit(1)
+    if use_opcodes and args.opcodes_mode == "capstone" and args.m:
+        try:
+            from yarml import opcode_extractor as cap_opcode_module
+            from yarml import build_opcode_db as cap_db_module
+        except ImportError as e:
+            print("[E] Capstone opcodes need the yarml package and capstone (pip install capstone): %s" % e)
+            sys.exit(1)
+        db_path = get_abs_path(args.opcodes_db)
+        if not os.path.isfile(db_path):
+            print("[E] Capstone opcode database not found: %s (build it with python -m yarml.build_opcode_db)"
+                  % db_path)
+            sys.exit(1)
+        hashes, counts, meta = cap_db_module.load_db(db_path)
+        cap_db = {"hashes": hashes, "counts": counts, "meta": meta}
+        print("[+] Capstone opcode database: %d goodware patterns from %d PE files (window %d, sample 1/%d)" % (
+            len(hashes), meta.get("pe_files", 0), meta["window"], meta["sample"]))
 
     # yarML string scorer (only imported with --ml, so TensorFlow stays optional)
     ml_scorer = None
@@ -2503,7 +2633,7 @@ Recommended command line:
             # Opcode databases
             if file.startswith("good-opcodes"):
                 try:
-                    if use_opcodes:
+                    if use_opcodes and args.opcodes_mode == "yargen":
                         print("[+] Loading %s ..." % filePath)
                         good_op_json = load(get_abs_path(filePath))
                         good_opcodes_db.update(good_op_json)
@@ -2536,7 +2666,7 @@ Recommended command line:
                 except Exception as e:
                     traceback.print_exc()
 
-        if use_opcodes and len(good_opcodes_db) < 1:
+        if use_opcodes and args.opcodes_mode == "yargen" and len(good_opcodes_db) < 1:
             print("[E] Missing goodware opcode databases."
                   "    Please run 'yarGen.py --update' to retrieve the newest database set.")
             use_opcodes = False

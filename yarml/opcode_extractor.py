@@ -260,6 +260,21 @@ def extract_patterns(data: bytes, window: int = DEFAULT_WINDOW, sample: int = DE
     return out
 
 
+def fixed_bytes(pattern: str) -> int:
+    return sum(1 for t in pattern.split() if t != "??")
+
+
+def file_patterns(task):
+    """(path, window, sample, max_code) -> (path, patterns); for process pools."""
+    path, window, sample, max_code = task
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        return path, extract_patterns(data, window, sample, max_code)
+    except Exception:
+        return path, []
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Print the opcode patterns of a PE file")
     ap.add_argument("file")
