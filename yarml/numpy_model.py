@@ -3,7 +3,8 @@
 Keras .h5 files saved by Keras 2 (e.g. with a mixed_float16 policy) do not load
 in Keras 3 (TF >= 2.16), and TF wheels are not available for every Python. The
 scorers are small Sequential models, so they are re-implemented here with
-NumPy and read straight from the .h5 file with h5py:
+NumPy and read straight from the .h5 file with h5py (files saved by Keras 2 and
+by Keras 3 with model.save("x.h5") both work):
 
     Embedding, Conv1D, GlobalMaxPooling1D, GlobalAveragePooling1D, MaxPooling1D,
     Flatten, Dropout / SpatialDropout1D (identity at inference), Dense, Activation
