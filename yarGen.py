@@ -423,6 +423,18 @@ def rank_cap_opcodes(opcodes) -> list[str]:
     return ranked[:int(args.n)]
 
 
+def opcode_condition(cond_combined, rule_strings, n_opcodes):
+    """String and opcode parts of a condition where opcodes are ANDed with strings.
+    Upstream requires all opcodes; with --opcodes-min K only K of them, and "them"
+    in the string part must then name the strings only (it counts opcodes too)."""
+    k = args.opcodes_min
+    if not k or k >= n_opcodes:
+        return cond_combined, " and all of ($op*)"
+    lines = rule_strings.splitlines()
+    ids = [p for p in ("$x*", "$s*") if any(l.lstrip().startswith(p[:2]) for l in lines)]
+    return cond_combined.replace("them", "(%s)" % ", ".join(ids)), " and %d of ($op*)" % k
+
+
 def get_pe_info(fileData: bytes) -> tuple[str, list[str]]:
     """
     Get different PE attributes and hashes by lief
@@ -1409,9 +1421,11 @@ def generate_rules(file_strings, file_opcodes, super_rules, file_info, inverse_s
                 elif not low_scoring_strings > 0 and high_scoring_strings > 0:
                     cond_combined = "{0}".format(cond_hs)
                 if opcodes_included:
-                    cond_op = " and all of ($op*)"
                     if string_rule_count == 0:  # opcode-only rule
                         cond_combined, cond_op = "all of ($op*)", ""
+                    else:
+                        cond_combined, cond_op = opcode_condition(cond_combined, rule_strings,
+                                                                  len(file_opcodes[filePath]))
 
                 # Opcodes (if needed)
                 if cond_op or needs_brackets:
@@ -1449,6 +1463,14 @@ def generate_rules(file_strings, file_opcodes, super_rules, file_info, inverse_s
         printed_combi = {}
         for super_rule in super_rules:
             try:
+                if cap_mode:
+                    # patterns found in every file of the super rule (upstream takes the
+                    # opcodes of the last file only, which the other files rarely contain)
+                    shared = set.intersection(*[cap_candidates.get(f, set()) for f in super_rule["files"]])
+                    cap_super_opcodes = rank_cap_opcodes(shared)
+                    if args.opcodes_super_require and not cap_super_opcodes:
+                        cap_stats["super_dropped"] += 1
+                        continue
                 rule = ""
                 # Prepare Name
                 rule_name = ""
@@ -1507,10 +1529,7 @@ def generate_rules(file_strings, file_opcodes, super_rules, file_info, inverse_s
 
                 # Adding the opcodes
                 if cap_mode:
-                    # patterns found in every file of the super rule (upstream takes the
-                    # opcodes of the last file only, which the other files rarely contain)
-                    shared = set.intersection(*[cap_candidates.get(f, set()) for f in super_rule["files"]])
-                    tmp_file_opcodes = rank_cap_opcodes(shared)
+                    tmp_file_opcodes = cap_super_opcodes
                 elif file_opcodes.get(filePath) is None:
                     tmp_file_opcodes = {}
                 else:
@@ -1559,7 +1578,7 @@ def generate_rules(file_strings, file_opcodes, super_rules, file_info, inverse_s
                 elif not low_scoring_strings > 0 and high_scoring_strings > 0:
                     cond_combined = "{0}".format(cond_hs)
                 if opcodes_included:
-                    cond_op = " and all of ($op*)"
+                    cond_combined, cond_op = opcode_condition(cond_combined, rule_strings, len(tmp_file_opcodes))
 
                 condition2 = "( {0} ){1}".format(cond_combined, cond_op)
                 # condition_strings could be ""
@@ -2145,6 +2164,9 @@ def processSampleDir(targetDir):
     if cap_db is not None and cap_stats["patterns"]:
         print("[=] Capstone opcodes: %d patterns extracted, %d (%.1f%%) found in goodware and dropped" % (
             cap_stats["patterns"], cap_stats["goodware"], 100.0 * cap_stats["goodware"] / cap_stats["patterns"]))
+        if args.opcodes_super_require:
+            print("[=] Capstone opcodes: %d super rules dropped (no opcode shared by all their files)"
+                  % cap_stats["super_dropped"])
     if ml_scorer is not None and mlStats["strings"]:
         print("[=] ML: scored %d of %d string evaluations (%.1f%%), %d distinct strings" % (
             mlStats["scored"], mlStats["strings"], 100.0 * mlStats["scored"] / mlStats["strings"],
@@ -2342,6 +2364,13 @@ if __name__ == '__main__':
                               default='./dbs/good-capopcodes.npz',
                               help='Goodware database for --opcodes-mode capstone, from yarml.build_opcode_db '
                                    '(default=./dbs/good-capopcodes.npz)')
+    group_opcode.add_argument('--opcodes-min', dest='opcodes_min', metavar='K', type=int, default=None,
+                              help='Rules with strings require only K of their opcodes (K of ($op*)) instead '
+                                   'of all of them; opcode-only rules still require all (default: all)')
+    group_opcode.add_argument('--opcodes-super-require', dest='opcodes_super_require', action='store_true',
+                              default=False,
+                              help='Capstone mode: drop super rules without an opcode shared by all their files '
+                                   '(generic super rules cause most false positives)')
     group_opcode.add_argument('--opcodes-max', dest='opcodes_max', metavar='N', type=int, default=1000,
                               help='Capstone mode: candidate patterns kept per sample (default=1000)')
     group_opcode.add_argument('--opcodes-workers', dest='opcodes_workers', metavar='N', type=int,
@@ -2413,7 +2442,7 @@ Recommended command line:
     cap_db = None
     cap_precomputed = {}
     cap_opcode_counts = {}
-    cap_stats = {"patterns": 0, "goodware": 0}
+    cap_stats = {"patterns": 0, "goodware": 0, "super_dropped": 0}
     if use_opcodes and args.opcodes_mode == "capstone" and args.g:
         print("[E] -g with --opcodes-mode capstone is not supported: build the goodware opcode database "
               "with python -m yarml.build_opcode_db")
