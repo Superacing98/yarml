@@ -1,6 +1,6 @@
 {
   "name": "char-cnn-v2-16GB",
-  "description": "Char-level CNN trained by train_model_tf.py on token/x_data_padded.npy (tokenizer.py, dataset/strings_dataset.csv)",
+  "description": "Char-level CNN v2 of the original yarML prototype, trained on token/x_data_padded.npy (training scripts in git history, commit 6ef4d6b)",
   "model": "yara_scorer_cnn_v2_16GB.h5",
   "tokenizer": "../token/tokenizer.json",
   "char_level": true,

@@ -1,18 +1,11 @@
 lief>=0.13.0
 lxml>=4.9.0
-tensorflow>=2.10.0  # optional for yarGen --ml (numpy engine is used by default)
 numpy>=1.21.0
-h5py>=3.0.0  # numpy inference engine (yarml.numpy_model), reads the .h5 models without TensorFlow
-pandas>=1.3.0
-scikit-learn>=1.0.0
-tqdm>=4.62.0
-yara-python>=4.3.0  # rule evaluation (yarml.evaluate / yarml.experiment)
+h5py>=3.0.0  # NumPy inference of the .h5 string scorers (yarml.numpy_model), no TensorFlow needed
+scikit-learn>=1.0.0  # opcode scorer (yarml.opcode_scorer / yarml.train_opcode_scorer)
+yara-python>=4.3.0  # rule evaluation and validation (yarml.evaluate / experiment / validate_rules)
 capstone>=5.0.0  # opcode patterns (yarml.opcode_extractor / yarml.build_opcode_db)
-scandir>=1.10.0; python_version < "3.5"
 
-# Optional for GPU support
-# tensorflow[and-cuda]>=2.10.0
-
-# Optional for better performance
-# optuna>=3.0.0  # For hyperparameter optimization
-# tensorboard>=2.10.0  # For visualization
+# Optional: only to train the string scorer (yarml.train_string_scorer) or to run it
+# with yarGen --ml-engine tensorflow
+# tensorflow>=2.10.0
