@@ -57,20 +57,6 @@ def _patterns(task):
         return path, []
 
 
-def find_files(corpus, split, max_size):
-    """sha256 -> (path, family, "train"/"test") for the files of split.json."""
-    wanted = {}
-    for part in ("train", "test"):
-        for sha, fam in split[part].items():
-            wanted[sha.lower()] = (fam, part)
-    found = {}
-    for path in ev.iter_files(corpus, max_size):
-        sha = ev.sha256_file(path)
-        if sha in wanted and sha not in found:
-            found[sha] = (path,) + wanted[sha]
-    return found, len(wanted)
-
-
 def yargen_rank(pool, count):
     """yarGen's rank_cap_opcodes: more samples first, then fixed bytes, then text."""
     usable = [p for p in pool if count[p] < MAX_COUNT]
@@ -96,7 +82,7 @@ def main(argv=None):
         split = json.load(f)
 
     print("[+] Hashing corpus to find the files of %s ..." % args.split)
-    files, expected = find_files(args.corpus, split, args.max_size << 20)
+    files, expected = ev.find_split_files(args.corpus, split, args.max_size << 20)
     if not files:
         raise SystemExit("[E] none of the files in split.json was found under %s" % args.corpus)
     if len(files) < expected:

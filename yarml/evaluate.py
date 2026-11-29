@@ -81,6 +81,21 @@ def hash_families(files: Dict[str, str]) -> Dict[str, str]:
     return {sha256_file(p): fam for p, fam in files.items()}
 
 
+def find_split_files(corpus: str, split: dict, max_size: int = 0):
+    """Files of an experiment's split.json found under `corpus`.
+    -> ({sha256: (path, family, "train" or "test")}, number of files in the split)"""
+    wanted = {}
+    for part in ("train", "test"):
+        for sha, fam in split[part].items():
+            wanted[sha.lower()] = (fam, part)
+    found = {}
+    for path in iter_files(corpus, max_size):
+        sha = sha256_file(path)
+        if sha in wanted and sha not in found:
+            found[sha] = (path,) + wanted[sha]
+    return found, len(wanted)
+
+
 # --------------------------------------------------------------------- rules
 def compile_rules(rules_path: str):
     if yara is None:
@@ -157,15 +172,42 @@ def evaluate(rules_path: str,
              train_hash_family: Optional[Dict[str, str]] = None,
              timeout: int = 60,
              verbose: bool = True,
-             threads: int = 1) -> dict:
+             threads: int = 1,
+             keep_hits: bool = False):
+    """Scan malware and goodware with the rules -> report. With keep_hits=True it
+    returns (report, raw): raw holds the scan results, so that the report of a
+    subset of the rules can be made with subset_report() without scanning again."""
     rules = compile_rules(rules_path)
-    rule_ids = [r.identifier for r in rules]
-    sources = rule_source_count(rules)
-    fams_by_rule = rule_families(rules, train_hash_family or {})
-    family_aware = bool(train_hash_family)
+    raw = {"rule_ids": [r.identifier for r in rules],
+           "sources": rule_source_count(rules),
+           "fams_by_rule": rule_families(rules, train_hash_family or {}),
+           "family_aware": bool(train_hash_family)}
+    raw["mal_hits"] = scan(rules, malware.keys(), timeout, "malware" if verbose else "", threads)
+    raw["good_hits"] = scan(rules, goodware, timeout, "goodware" if verbose else "", threads)
+    report = build_report(rules_path, raw, malware, goodware)
+    return (report, raw) if keep_hits else report
 
-    mal_hits = scan(rules, malware.keys(), timeout, "malware" if verbose else "", threads)
-    good_hits = scan(rules, goodware, timeout, "goodware" if verbose else "", threads)
+
+def subset_report(raw: dict, keep: Iterable[str], rules_path: str, malware: Dict[str, str],
+                  goodware: List[str]) -> dict:
+    """Report of the rules in `keep` only, from the scan results of the full set.
+    Exact: a YARA rule matches the same files whatever other rules are compiled
+    with it (yarGen rules never reference each other)."""
+    keep = set(keep)
+
+    def only_kept(hits):
+        return None if hits is None else [r for r in hits if r in keep]
+
+    sub = dict(raw)
+    sub["rule_ids"] = [r for r in raw["rule_ids"] if r in keep]
+    sub["mal_hits"] = {p: only_kept(h) for p, h in raw["mal_hits"].items()}
+    sub["good_hits"] = {p: only_kept(h) for p, h in raw["good_hits"].items()}
+    return build_report(rules_path, sub, malware, goodware)
+
+
+def build_report(rules_path: str, raw: dict, malware: Dict[str, str], goodware: List[str]) -> dict:
+    rule_ids, sources, fams_by_rule = raw["rule_ids"], raw["sources"], raw["fams_by_rule"]
+    family_aware, mal_hits, good_hits = raw["family_aware"], raw["mal_hits"], raw["good_hits"]
 
     # ---- per family
     per_family = defaultdict(lambda: {"samples": 0, "detected_any": 0, "detected_own": 0,

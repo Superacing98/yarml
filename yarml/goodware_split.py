@@ -8,7 +8,8 @@ same DLL shipped by several programs) always land in the same half.
     python -m yarml.goodware_split -g "C:\\Program Files" --out results\\goodware_split.json
 
 Writes {"meta": ..., "db": [paths], "db_unique": [one path per content], "eval": [paths]}.
-Use "db_unique" to build databases and "eval" in yarml.experiment --goodware-split.
+Use "db_unique" to build databases and to validate rules (yarml.validate_rules),
+and "eval" in yarml.experiment --goodware-split.
 """
 
 import argparse
@@ -45,8 +46,13 @@ def split_goodware(paths, db_ratio):
 
 def load_eval_files(split_path, max_size=0):
     """The evaluation half of a split file (files that no longer exist are skipped)."""
+    return load_split_files(split_path, "eval", max_size)
+
+
+def load_split_files(split_path, part, max_size=0):
+    """One part of a split file: "eval", "db" or "db_unique" (missing files are skipped)."""
     with open(split_path, encoding="utf-8") as f:
-        files = json.load(f)["eval"]
+        files = json.load(f)[part]
     out = []
     for p in files:
         try:

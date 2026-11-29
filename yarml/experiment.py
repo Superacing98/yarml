@@ -17,6 +17,12 @@ Example
 With a goodware database built from part of the goodware (yarml.build_opcode_db),
 pass --goodware-split instead of -g so that FP are counted on the other part only.
 
+With --validate every rule set is also scanned on validation goodware (the
+database half of --goodware-split and/or --validate-goodware dirs, never the
+files that measure FP), the rules that match are dropped (yarml.validate_rules)
+and the rest is reported as <config>_validated. Its results come from the same
+scans as the full rule set, so it costs one extra scan of the validation files.
+
 A configuration is "baseline" or "ml:<weight>", optionally followed by extra
 yarGen arguments after a '|', e.g. "ml:1.0|--opcodes -x 35" or
 "ml:1.0|--ml-mode signed --ml-model model\\string_scorer_v3.json".
@@ -35,6 +41,7 @@ import sys
 import time
 
 from . import evaluate as ev
+from . import validate_rules as vr
 from .goodware_split import load_eval_files
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -122,6 +129,10 @@ def write_markdown(path, meta, results, skipped):
              "- goodware: %s - files: %d" % (", ".join("`%s`" % g for g in meta["goodware"]),
                                               meta["goodware_files"]),
              "- split: test ratio %.2f, seed %d" % (meta["test_ratio"], meta["seed"]), ""]
+    if meta.get("validation"):
+        v = meta["validation"]
+        lines[-1:-1] = ["- validation (`_validated` rows): rules matching more than %d of %d goodware files "
+                        "(%s) are dropped" % (v["max_hits"], v["files"], ", ".join(v["goodware"]))]
     if skipped:
         lines += ["Families skipped (fewer than %d samples): %s" % (
             meta["min_family_size"], ", ".join("%s (%d)" % kv for kv in sorted(skipped.items()))), ""]
@@ -192,10 +203,19 @@ def main(argv=None):
                    help="Skip yarGen for a config whose <out>/<name>.yar already exists (same seed/corpus "
                         "give the same split, so the rules stay valid)")
     p.add_argument("--keep-train", action="store_true", help="Keep the hard-linked train set in <out>/train")
+    p.add_argument("--validate", action="store_true",
+                   help="Also report every config after dropping the rules that match validation goodware "
+                        "(<config>_validated): the 'db_unique' half of --goodware-split and/or --validate-goodware")
+    p.add_argument("--validate-goodware", action="append", default=[],
+                   help="Validation goodware dir for --validate (repeatable)")
+    p.add_argument("--validate-max-hits", type=int, default=0,
+                   help="--validate keeps rules matching at most K validation files (default 0)")
     args = p.parse_args(argv)
 
     if not args.goodware and not args.goodware_split:
         raise SystemExit("[E] give the goodware with -g and/or --goodware-split")
+    if args.validate and not args.goodware_split and not args.validate_goodware:
+        raise SystemExit("[E] --validate needs --goodware-split (its db half) and/or --validate-goodware")
     if args.test_ratio <= 0 or args.test_ratio >= 1:
         raise SystemExit("[E] --test-ratio must be between 0 and 1")
     configs = [parse_config(c) for c in (args.config or ["baseline", "ml:1.0"])]
@@ -216,7 +236,7 @@ def main(argv=None):
     print("[+] Reading corpus %s ..." % corpus_root)
     if not os.path.isdir(corpus_root):
         raise SystemExit("[E] Corpus folder not found: %s" % corpus_root)
-    for g in args.goodware:
+    for g in args.goodware + args.validate_goodware:
         if not os.path.isdir(g):
             raise SystemExit("[E] Goodware folder not found: %s" % os.path.abspath(g))
     corpus = ev.collect_corpus(corpus_root, max_size)
@@ -244,6 +264,16 @@ def main(argv=None):
     if args.goodware_split:
         goodware += load_eval_files(args.goodware_split, max_size)
     print("[+] Goodware files: %d" % len(goodware))
+    validation = []
+    if args.validate:
+        validation = vr.validation_files(args.validate_goodware, args.goodware_split, max_size)
+        overlap = set(map(os.path.normcase, validation)) & set(map(os.path.normcase, goodware))
+        if overlap:
+            raise SystemExit("[E] %d validation goodware files are also used to measure FP (e.g. %s): "
+                             "validate on other files" % (len(overlap), next(iter(overlap))))
+        if not validation:
+            raise SystemExit("[E] --validate: no validation goodware files found")
+        print("[+] Validation goodware files: %d" % len(validation))
 
     train_hash_family = ev.hash_families(train)
     with open(os.path.join(out, "split.json"), "w", encoding="utf-8") as f:
@@ -273,8 +303,8 @@ def main(argv=None):
                     continue
                 print("[+] [%s] yarGen done in %.0fs, evaluating ..." % (name, secs))
             try:
-                report = ev.evaluate(rules_path, test, goodware, train_hash_family, args.timeout,
-                                     threads=args.threads)
+                report, raw = ev.evaluate(rules_path, test, goodware, train_hash_family, args.timeout,
+                                          threads=args.threads, keep_hits=True)
             except Exception as e:  # e.g. yara.SyntaxError: keep going with the other configs
                 print("[E] [%s] evaluation failed: %s" % (name, e))
                 if "SyntaxError" in type(e).__name__:
@@ -285,6 +315,26 @@ def main(argv=None):
             report["command"] = cmd
             results[name] = report
             print(ev.format_summary(name, report["summary"]))
+            if validation:
+                vname = name + "_validated"
+                vpath = os.path.join(out, "%s.yar" % vname)
+                print("[+] [%s] validating the rules on %d goodware files ..." % (name, len(validation)))
+                try:
+                    info, drop = vr.validate(rules_path, vpath, validation, args.validate_max_hits,
+                                             args.timeout, args.threads)
+                except Exception as e:  # keep going with the other configs
+                    print("[E] [%s] validation failed: %s" % (name, e))
+                    results[vname] = {"error": "validation failed: %s" % e, "log": log_path, "command": cmd}
+                    continue
+                vreport = ev.subset_report(raw, [r for r in raw["rule_ids"] if r not in drop], vpath,
+                                           test, goodware)
+                vreport["validation"] = {k: v for k, v in info.items() if k != "dropped_rules"}
+                vreport["yargen_seconds"], vreport["command"] = report["yargen_seconds"], cmd
+                results[vname] = vreport
+                print("[+] [%s] %d rules dropped (%d super), %d kept (%.0fs)" % (
+                    name, info["dropped"], info["dropped_super"], info["kept"], info["seconds"]))
+                print(ev.format_summary(vname, vreport["summary"]))
+            del raw
     finally:
         if not args.keep_train:
             shutil.rmtree(train_dir, ignore_errors=True)
@@ -296,6 +346,11 @@ def main(argv=None):
             "families": len(set(train.values())), "train_files": len(train), "test_files": len(test),
             "goodware_files": len(goodware), "test_ratio": args.test_ratio, "seed": args.seed,
             "min_family_size": args.min_family_size, "configs": configs, "yargen_args": common}
+    if validation:
+        meta["validation"] = {"goodware": [os.path.abspath(g) for g in args.validate_goodware] +
+                                          (["db half of %s" % os.path.abspath(args.goodware_split)]
+                                           if args.goodware_split else []),
+                              "files": len(validation), "max_hits": args.validate_max_hits}
     with open(os.path.join(out, "report.json"), "w", encoding="utf-8") as f:
         json.dump({"meta": meta, "skipped_families": skipped, "results": results}, f, indent=2)
     write_markdown(os.path.join(out, "report.md"), meta, results, skipped)
