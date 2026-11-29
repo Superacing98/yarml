@@ -416,11 +416,22 @@ def extract_cap_opcodes(fileData, filePath=None) -> list[str]:
 
 
 def rank_cap_opcodes(opcodes) -> list[str]:
-    """Best -n patterns: found in more training samples first (more likely to be
-    shared by the family), then more fixed bytes, then text (deterministic)."""
-    ranked = sorted(set(opcodes), key=lambda p: (-cap_opcode_counts.get(p, 1),
-                                                  -cap_opcode_module.fixed_bytes(p), p))
-    return ranked[:int(args.n)]
+    """Best -n patterns. --opcodes-rank count: found in more training samples first
+    (more likely to be shared by the family), then more fixed bytes, then text.
+    ml: probability of the yarML opcode scorer (--opcodes-model) that the pattern is
+    also in other samples of the family; count+ml: count first, then that probability."""
+    opcodes = set(opcodes)
+    if args.opcodes_rank == "count":
+        key = lambda p: (-cap_opcode_counts.get(p, 1), -cap_opcode_module.fixed_bytes(p), p)
+    else:
+        new = [p for p in opcodes if p not in cap_ml_scores]
+        if new:
+            cap_ml_scores.update(zip(new, cap_scorer.score(new).tolist()))
+        if args.opcodes_rank == "ml":
+            key = lambda p: (-cap_ml_scores[p], p)
+        else:
+            key = lambda p: (-cap_opcode_counts.get(p, 1), -cap_ml_scores[p], p)
+    return sorted(opcodes, key=key)[:int(args.n)]
 
 
 def opcode_condition(cond_combined, rule_strings, n_opcodes):
@@ -2371,6 +2382,15 @@ if __name__ == '__main__':
                               default=False,
                               help='Capstone mode: drop super rules without an opcode shared by all their files '
                                    '(generic super rules cause most false positives)')
+    group_opcode.add_argument('--opcodes-rank', dest='opcodes_rank', choices=['count', 'ml', 'count+ml'],
+                              default='count',
+                              help='Capstone mode: how the -n opcodes of a rule are chosen. count: found in '
+                                   'more training samples first; ml: yarML opcode scorer (--opcodes-model); '
+                                   'count+ml: count first, then the scorer (default=count)')
+    group_opcode.add_argument('--opcodes-model', dest='opcodes_model', metavar='file.npz',
+                              default='./model/opcode_scorer.npz',
+                              help='Opcode scorer for --opcodes-rank ml / count+ml, from '
+                                   'yarml.train_opcode_scorer (default=./model/opcode_scorer.npz)')
     group_opcode.add_argument('--opcodes-max', dest='opcodes_max', metavar='N', type=int, default=1000,
                               help='Capstone mode: candidate patterns kept per sample (default=1000)')
     group_opcode.add_argument('--opcodes-workers', dest='opcodes_workers', metavar='N', type=int,
@@ -2443,6 +2463,8 @@ Recommended command line:
     cap_precomputed = {}
     cap_opcode_counts = {}
     cap_stats = {"patterns": 0, "goodware": 0, "super_dropped": 0}
+    cap_scorer = None
+    cap_ml_scores = {}
     if use_opcodes and args.opcodes_mode == "capstone" and args.g:
         print("[E] -g with --opcodes-mode capstone is not supported: build the goodware opcode database "
               "with python -m yarml.build_opcode_db")
@@ -2463,6 +2485,15 @@ Recommended command line:
         cap_db = {"hashes": hashes, "counts": counts, "meta": meta}
         print("[+] Capstone opcode database: %d goodware patterns from %d PE files (window %d, sample 1/%d)" % (
             len(hashes), meta.get("pe_files", 0), meta["window"], meta["sample"]))
+        if args.opcodes_rank != "count":
+            model_path = get_abs_path(args.opcodes_model)
+            if not os.path.isfile(model_path):
+                print("[E] Opcode scorer not found: %s (train it with python -m yarml.train_opcode_scorer)"
+                      % model_path)
+                sys.exit(1)
+            from yarml.opcode_scorer import OpcodeScorer
+            cap_scorer = OpcodeScorer.load(model_path)
+            print("[+] Opcode scorer: %s (opcodes ranked by %s)" % (model_path, args.opcodes_rank))
 
     # yarML string scorer (only imported with --ml, so TensorFlow stays optional)
     ml_scorer = None
