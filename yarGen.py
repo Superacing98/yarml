@@ -2399,7 +2399,7 @@ if __name__ == '__main__':
 
     group_ml = parser.add_argument_group('Machine Learning (yarML)')
     group_ml.add_argument('--ml', action='store_true', default=False,
-                          help='Add an ML bonus to the string scores (requires TensorFlow)')
+                          help='Add an ML bonus to the string scores (yarml string scorer; numpy engine, TensorFlow optional)')
     group_ml.add_argument('--ml-model', dest='ml_model', metavar='bundle.json',
                           default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                'model', 'string_scorer_cnn_v2_16GB.json'),
