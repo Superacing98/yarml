@@ -83,8 +83,9 @@ def yara_literal(yg, s):
 
 
 def compile_family(pools):
-    """pools: {(train index, kind): [literals]} -> compiled rules named r<idx>_<kind><chunk>.
-    A literal that YARA rejects is removed and the family compiled again."""
+    """pools: {(train index, kind): [literals]} -> (rules named r<idx>_<kind><chunk>,
+    literals removed, final pools). Duplicate literals are merged and a literal that
+    YARA rejects is removed; string $s<j> of chunk c is final_pools[key][c * CHUNK + j]."""
     pools = {k: list(dict.fromkeys(v)) for k, v in pools.items() if v}
     removed = 0
     for _ in range(1000):
@@ -100,9 +101,9 @@ def compile_family(pools):
                 lines.append("    any of them")
                 lines.append("}")
         if not lines:
-            return None, removed
+            return None, removed, pools
         try:
-            return yara.compile(source="\n".join(lines)), removed
+            return yara.compile(source="\n".join(lines)), removed, pools
         except yara.SyntaxError as e:
             m = LINE_RE.search(str(e))
             if not m or int(m.group(1)) not in where:
@@ -120,11 +121,37 @@ def shared_counts(rules, path, timeout):
     except yara.Error:
         return None
     out = Counter()
+    for (idx, kind, _), ids in matched_strings(matches).items():
+        out[(idx, kind)] += len(ids)  # chunks of one pool hold different strings
+    return out
+
+
+def matched_strings(matches):
+    """YARA matches of compile_family rules -> {(train index, kind, chunk): {string number}}."""
+    out = {}
     for m in matches:
         head, _, rest = m.rule[1:].partition("_")
         ids = {sm.identifier if hasattr(sm, "identifier") else sm[1] for sm in m.strings}
-        out[(int(head), rest[0])] += len(ids)  # chunks of one pool hold different strings
+        out[(int(head), rest[0], int(rest[1:]))] = {int(i[2:]) for i in ids}
     return out
+
+
+def load_goodware(dbs, candidates, t0):
+    """Strings of `candidates` found in the yarGen goodware DBs. -> (set, DB file names)"""
+    db_files = sorted(f for f in os.listdir(dbs) if f.startswith("good-strings") and f.endswith(".db"))
+    if not db_files:
+        raise SystemExit("[E] no good-strings*.db in %s" % dbs)
+    good = set()
+    for name in db_files:
+        with gzip.open(os.path.join(dbs, name), "rb") as f:
+            part = json.loads(f.read())
+        if len(candidates) < len(part):
+            good.update(s for s in candidates if s in part)
+        else:
+            good.update(s for s in part if s in candidates)
+        del part
+        print("[+]   %s: %d train strings found in goodware so far (%.0fs)" % (name, len(good), time.time() - t0))
+    return good, db_files
 
 
 def main(argv=None):
@@ -169,19 +196,7 @@ def main(argv=None):
     print("[+] %d distinct strings" % len(count))
 
     # ---- goodware strings (yarGen DBs, read one part at a time)
-    db_files = sorted(f for f in os.listdir(args.dbs) if f.startswith("good-strings") and f.endswith(".db"))
-    if not db_files:
-        raise SystemExit("[E] no good-strings*.db in %s" % args.dbs)
-    good = set()
-    for name in db_files:
-        with gzip.open(os.path.join(args.dbs, name), "rb") as f:
-            part = json.loads(f.read())
-        if len(count) < len(part):
-            good.update(s for s in count if s in part)
-        else:
-            good.update(s for s in part if s in count)
-        del part
-        print("[+]   %s: %d train strings found in goodware so far (%.0fs)" % (name, len(good), time.time() - t0))
+    good, db_files = load_goodware(args.dbs, count, t0)
 
     # ---- per family: YARA rules from the train pools, scanned on the test files
     yg = load_yargen(args.yargen)
@@ -199,7 +214,7 @@ def main(argv=None):
                 lits = [lit for lit in (yara_literal(yg, s) for s in usable if keep(s)) if lit]
                 pools[(idx, kind)] = lits
             pool_sizes.append(len(pools[(idx, "p")]))
-        rules, removed = compile_family(pools)
+        rules, removed, _ = compile_family(pools)
         rejected += removed
         for t in sorted(tests.get(fam, [])):
             counts = shared_counts(rules, t, args.timeout) if rules is not None else Counter()
