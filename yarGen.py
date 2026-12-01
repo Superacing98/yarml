@@ -507,6 +507,7 @@ def sample_string_evaluation(string_stats, opcode_stats, file_info):
 
         # If string occurs not too often in (goodware) sample files
         if string_stats[string]["count"] < 10:
+            string_counts[string] = string_stats[string]["count"]
             # If string list in file dictionary not yet exists
             for filePath in string_stats[string]["files"]:
                 if filePath in file_strings:
@@ -636,7 +637,10 @@ def filter_opcode_set(opcode_set: list[str]) -> list[str]:
     return useful_set[:int(args.n)]
 
 
-def filter_string_set(string_set):
+def filter_string_set(string_set, rank_by_count=False):
+    # rank_by_count (yarML, --string-rank count): order by the number of training
+    # samples that contain the string, then by score. Scores are unchanged, so $x
+    # strings and conditions are decided as before.
     # This is the only set we have - even if it's a weak one
     useful_set = []
 
@@ -1033,7 +1037,15 @@ def filter_string_set(string_set):
     if ml_scorer is not None and localStringScores:
         apply_ml_scores(localStringScores, set(utfstrings))
 
-    sorted_set = sorted(localStringScores.items(), key=operator.itemgetter(1), reverse=True)
+    if rank_by_count:
+        utf_set = set(utfstrings)
+
+        def count_then_score(item):
+            raw = "UTF16LE:%s" % item[0] if item[0] in utf_set else item[0]
+            return string_counts.get(raw, 1), item[1]
+        sorted_set = sorted(localStringScores.items(), key=count_then_score, reverse=True)
+    else:
+        sorted_set = sorted(localStringScores.items(), key=operator.itemgetter(1), reverse=True)
 
     # Only the top X strings
     c = 0
@@ -1072,8 +1084,8 @@ def apply_ml_scores(localStringScores, utf_set):
     """
     weight = float(args.ml_weight)
     strings = list(localStringScores.keys())
-    if args.ml_no_prune or args.strings or weight < 0:
-        to_score = strings
+    if args.ml_no_prune or args.strings or weight < 0 or args.string_rank != "score":
+        to_score = strings  # pruning assumes rules take the top scores
     else:
         to_score = ml_candidates(localStringScores, *ml_bonus_range(weight))
     probs = dict(zip(to_score, ml_scorer.predict(to_score))) if to_score else {}
@@ -1269,7 +1281,8 @@ def generate_rules(file_strings, file_opcodes, super_rules, file_info, inverse_s
             print("[-] Filtering string set for %s ..." % filePath)
 
             # Replace the original string set with the filtered one
-            file_strings[filePath] = filter_string_set(file_strings[filePath])
+            file_strings[filePath] = filter_string_set(file_strings[filePath],
+                                                       rank_by_count=args.string_rank == "count")
 
             print("[-] Filtering opcode set for %s ..." % filePath)
 
@@ -2301,6 +2314,12 @@ if __name__ == '__main__':
                                             'will be applied)', metavar='maxstrings', default=20)
     group_creation.add_argument('--excludegood', help='Force the exclude all goodware strings', action='store_true',
                                 default=False)
+    group_creation.add_argument('--string-rank', dest='string_rank', choices=['score', 'count'], default='score',
+                                help='yarML: how the strings of simple rules are chosen. score: highest score '
+                                     'first (upstream); count: found in more training samples first, then '
+                                     'score (strings shared by more samples are more likely in new samples of '
+                                     'the family; scores, $x strings and conditions are unchanged) '
+                                     '(default=score)')
 
     group_output = parser.add_argument_group('Rule Output')
     group_output.add_argument('-o', help='Output rule file', metavar='output_rule_file', default='yargen_rules.yar')
@@ -2462,7 +2481,8 @@ Recommended command line:
     cap_db = None
     cap_precomputed = {}
     cap_opcode_counts = {}
-    cap_stats = {"patterns": 0, "goodware": 0, "super_dropped": 0}
+    string_counts = {}  # string -> training samples that contain it (--string-rank count)
+    cap_stats ={"patterns": 0, "goodware": 0, "super_dropped": 0}
     cap_scorer = None
     cap_ml_scores = {}
     if use_opcodes and args.opcodes_mode == "capstone" and args.g:
